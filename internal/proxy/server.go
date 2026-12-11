@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,7 +18,6 @@ import (
 
 	"emby-transcoder/internal/config"
 	"emby-transcoder/internal/emby"
-	"emby-transcoder/internal/inputproxy"
 	"emby-transcoder/internal/logging"
 	"emby-transcoder/internal/transcode"
 )
@@ -33,7 +30,6 @@ type Server struct {
 	transcodeHandler http.Handler
 	cancelReaper     context.CancelFunc
 	transcodeManager *transcode.Manager
-	inputProxy       *inputproxy.Proxy
 	dashboard        *dashboardAuthStore
 	configPath       string
 	restartFunc      func()
@@ -47,46 +43,12 @@ func New(cfg config.Config) (*Server, error) {
 }
 
 func NewWithTransport(cfg config.Config, transport http.RoundTripper) (*Server, error) {
-	upstreams, err := configuredUpstreams(cfg.Upstream)
+	upstream, err := configuredUpstream(cfg.Upstream)
 	if err != nil {
 		return nil, err
 	}
-	upstream := upstreams[0]
-	apiTransport := newFailoverTransport(transport, upstreams)
-
-	var acceleratedInput *inputproxy.Proxy
-	if cfg.Transcode.DownloadWorkers > 1 {
-		var downloadOrigins []string
-		for _, route := range upstreams {
-			downloadOrigins = append(downloadOrigins, route.Scheme+"://"+route.Host)
-		}
-		if len(downloadOrigins) == 1 {
-			downloadOrigins = nil
-		}
-		acceleratedInput, err = inputproxy.New(inputproxy.Options{
-			Workers:    cfg.Transcode.DownloadWorkers,
-			Mode:       cfg.Transcode.DownloadMode,
-			ChunkSize:  int64(cfg.Transcode.DownloadChunkMB) << 20,
-			BufferSize: int64(cfg.Transcode.DownloadBufferMB) << 20,
-			Transport:  transport,
-			Origins:    downloadOrigins,
-			CacheDir:   filepath.Join(cfg.Transcode.TempDir, "input-cache"),
-		})
-		if err != nil {
-			return nil, err
-		}
-		logging.Infof(
-			"accelerated input configured workers=%d mode=%s chunk_mb=%d buffer_mb=%d routes=%d",
-			acceleratedInput.Workers(),
-			cfg.Transcode.DownloadMode,
-			cfg.Transcode.DownloadChunkMB,
-			cfg.Transcode.DownloadBufferMB,
-			len(downloadOrigins),
-		)
-	}
-	var managerInputProxy transcode.InputProxy
-	if acceleratedInput != nil {
-		managerInputProxy = acceleratedInput
+	if transport == nil {
+		transport = http.DefaultTransport
 	}
 
 	manager, err := transcode.NewManagerStrict(transcode.Options{
@@ -95,7 +57,6 @@ func NewWithTransport(cfg config.Config, transport http.RoundTripper) (*Server, 
 		FFmpegPath:            cfg.Transcode.FFmpegPath,
 		HardwareDecode:        cfg.Transcode.HardwareDecode,
 		HardwareDevice:        cfg.Transcode.HardwareDevice,
-		InputProxy:            managerInputProxy,
 		BufferPauseThreshold:  cfg.Transcode.BufferPause,
 		BufferResumeThreshold: cfg.Transcode.BufferResume,
 		SegmentDuration:       cfg.Transcode.SegmentDuration,
@@ -103,9 +64,6 @@ func NewWithTransport(cfg config.Config, transport http.RoundTripper) (*Server, 
 		IdleTimeout:           cfg.Transcode.IdleTimeout,
 	})
 	if err != nil {
-		if acceleratedInput != nil {
-			_ = acceleratedInput.Close(context.Background())
-		}
 		return nil, err
 	}
 	logging.SetDebug(cfg.Server.Debug)
@@ -125,7 +83,7 @@ func NewWithTransport(cfg config.Config, transport http.RoundTripper) (*Server, 
 		originalDirector(req)
 		req.Host = upstream.Host
 	}
-	proxy.Transport = apiTransport
+	proxy.Transport = transport
 	proxy.ModifyResponse = localCapabilityResponse(cfg)
 	oldDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
@@ -137,7 +95,7 @@ func NewWithTransport(cfg config.Config, transport http.RoundTripper) (*Server, 
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 	}
-	client := &http.Client{Transport: apiTransport}
+	client := &http.Client{Transport: transport}
 
 	reaperCtx, cancelReaper := context.WithCancel(context.Background())
 	go manager.StartReaper(reaperCtx)
@@ -150,7 +108,6 @@ func NewWithTransport(cfg config.Config, transport http.RoundTripper) (*Server, 
 		transcodeHandler: handler,
 		cancelReaper:     cancelReaper,
 		transcodeManager: manager,
-		inputProxy:       acceleratedInput,
 		dashboard:        newDashboardAuthStore(),
 		configPath:       cfg.Path,
 		restartFunc:      func() { os.Exit(0) },
@@ -638,41 +595,13 @@ func redactURLString(raw string) string {
 	return parsed.String()
 }
 
-func configuredUpstreams(upstreamConfig config.Upstream) ([]*url.URL, error) {
-	values := upstreamConfig.URLs
-	if len(values) == 0 {
-		values = []string{upstreamConfig.URL}
+func configuredUpstream(upstreamConfig config.Upstream) (*url.URL, error) {
+	value := strings.TrimRight(strings.TrimSpace(upstreamConfig.URL), "/")
+	endpoint, err := url.Parse(value)
+	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Host == "" || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+		return nil, fmt.Errorf("invalid upstream.url")
 	}
-	var upstreams []*url.URL
-	seen := make(map[string]struct{}, len(values))
-	basePath := ""
-	for _, value := range values {
-		value = strings.TrimRight(strings.TrimSpace(value), "/")
-		parsed, err := url.Parse(value)
-		if err != nil ||
-			(parsed.Scheme != "http" && parsed.Scheme != "https") ||
-			parsed.Host == "" ||
-			parsed.RawQuery != "" ||
-			parsed.Fragment != "" {
-			return nil, fmt.Errorf("invalid upstream url: %s", value)
-		}
-		path := strings.TrimRight(parsed.Path, "/")
-		key := strings.ToLower(parsed.Scheme + "://" + parsed.Host + path)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		if len(upstreams) == 0 {
-			basePath = path
-		} else if path != basePath {
-			return nil, errors.New("all upstream urls must use the same base path")
-		}
-		upstreams = append(upstreams, parsed)
-	}
-	if len(upstreams) == 0 {
-		return nil, errors.New("upstream.url or upstream.urls is required")
-	}
-	return upstreams, nil
+	return endpoint, nil
 }
 
 func singleJoiningSlash(a, b string) string {
@@ -694,9 +623,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	if s.transcodeManager != nil {
 		s.transcodeManager.Close()
-	}
-	if s.inputProxy != nil {
-		return s.inputProxy.Close(ctx)
 	}
 	return nil
 }

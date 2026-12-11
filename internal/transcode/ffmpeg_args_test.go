@@ -212,86 +212,34 @@ func TestManagerIgnoresUploadFromReplacedSession(t *testing.T) {
 	manager.Close()
 }
 
-func TestFFmpegRunnerUsesAcceleratedInputAndReleasesIt(t *testing.T) {
+func TestFFmpegRunnerReadsOriginalInputDirectly(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fixture is unix-only")
 	}
 	dir := t.TempDir()
-	ffmpegPath := filepath.Join(dir, "ffmpeg")
-	if err := os.WriteFile(ffmpegPath, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" >&2\n"), 0o755); err != nil {
+	executable := filepath.Join(dir, "ffmpeg")
+	if err := os.WriteFile(executable, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" >&2\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	input := &recordingInputProxy{released: make(chan struct{})}
-	runner := FFmpegRunner{Path: ffmpegPath, InputProxy: input}
-	session := &Session{ID: "item123", Dir: dir}
-	request := Request{
-		InputURL: "http://upstream.local/video?X-Emby-Token=secret",
-		Headers:  http.Header{"X-Emby-Token": []string{"secret"}},
-	}
-
-	process, err := runner.Start(context.Background(), session, request)
+	request := Request{InputURL: "http://upstream.local/original.mp4", Headers: http.Header{"X-Emby-Token": {"example"}}}
+	process, err := (FFmpegRunner{Path: executable}).Start(context.Background(), &Session{ID: "movie", Dir: dir}, request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	execProcess, ok := process.(*execProcess)
-	if !ok {
-		t.Fatalf("process = %T", process)
+	if !process.(*execProcess).waitForExit(3 * time.Second) {
+		t.Fatal("FFmpeg did not exit")
 	}
-	if !execProcess.waitForExit(3 * time.Second) {
-		t.Fatal("fake ffmpeg did not exit")
-	}
-	select {
-	case <-input.released:
-	case <-time.After(time.Second):
-		t.Fatal("accelerated input registration was not released")
-	}
-	if input.rawURL != request.InputURL || input.headers.Get("X-Emby-Token") != "secret" {
-		t.Fatalf("registered source = %q headers=%v", input.rawURL, input.headers)
-	}
-	logData, err := os.ReadFile(filepath.Join(dir, "ffmpeg.log"))
+	data, err := os.ReadFile(filepath.Join(dir, "ffmpeg.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	logText := string(logData)
-	if !strings.Contains(logText, "http://127.0.0.1:12345/input") {
-		t.Fatalf("ffmpeg args do not use accelerated URL: %s", logText)
+	args := strings.Split(string(data), "\n")
+	input := slices.Index(args, "-i")
+	if input < 0 || args[input+1] != request.InputURL || slices.Index(args[input+2:], "-i") >= 0 {
+		t.Fatalf("FFmpeg must read the original input directly: %v", args)
 	}
-	if strings.Contains(logText, "upstream.local") || strings.Contains(logText, "-headers") || strings.Contains(logText, "secret") {
-		t.Fatalf("ffmpeg args leaked upstream source details: %s", logText)
-	}
-}
-
-func TestFFmpegProcessIsNotDoneUntilAcceleratedInputIsReleased(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell fixture is unix-only")
-	}
-	dir := t.TempDir()
-	ffmpegPath := filepath.Join(dir, "ffmpeg")
-	if err := os.WriteFile(ffmpegPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	input := &blockingReleaseInputProxy{
-		releaseStarted: make(chan struct{}),
-		allowRelease:   make(chan struct{}),
-	}
-	runner := FFmpegRunner{Path: ffmpegPath, InputProxy: input}
-	process, err := runner.Start(context.Background(), &Session{ID: "item123", Dir: dir}, Request{InputURL: "http://upstream/video"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	execProcess := process.(*execProcess)
-
-	select {
-	case <-input.releaseStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("input release did not start")
-	}
-	if execProcess.waitForExit(20 * time.Millisecond) {
-		t.Fatal("process reported done before input release completed")
-	}
-	close(input.allowRelease)
-	if !execProcess.waitForExit(time.Second) {
-		t.Fatal("process did not report done after input release")
+	if !slices.Contains(args, "-headers") {
+		t.Fatal("upstream authentication headers missing")
 	}
 }
 
@@ -313,32 +261,6 @@ func TestBuildFFmpegArgsKeepsOutputLowLatencyWithoutUnsafeInputFlags(t *testing.
 			t.Fatalf("should not force risky probing arg %q for mkv/dts inputs: %v", risky, args)
 		}
 	}
-}
-
-type recordingInputProxy struct {
-	rawURL   string
-	headers  http.Header
-	released chan struct{}
-}
-
-type blockingReleaseInputProxy struct {
-	releaseStarted chan struct{}
-	allowRelease   chan struct{}
-}
-
-func (p *blockingReleaseInputProxy) Register(string, http.Header) (string, func(), error) {
-	return "http://127.0.0.1:12345/input", func() {
-		close(p.releaseStarted)
-		<-p.allowRelease
-	}, nil
-}
-
-func (p *recordingInputProxy) Register(rawURL string, headers http.Header) (string, func(), error) {
-	p.rawURL = rawURL
-	p.headers = headers.Clone()
-	return "http://127.0.0.1:12345/input", func() {
-		close(p.released)
-	}, nil
 }
 
 func TestBuildFFmpegArgsAppliesVAAPIHardwareDecodeBeforeInput(t *testing.T) {

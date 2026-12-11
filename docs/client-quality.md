@@ -38,7 +38,7 @@ cp docker/config/fnos.example.json docker/config/config.local.json
 mkdir -p docker/data/transcode
 ```
 
-3. 修改 `docker/config/config.local.json` 的 `upstream.urls` 为真实入口，保留入口本身所需的路径前缀。确认 `hardware_device` 与核显设备一致。先使用默认的单路会话与单路下载。可设置 `server.dashboard_password` 查看状态；该 Compose 以只读方式挂载配置，修改配置需在 NAS 文件中进行。
+3. 修改 `docker/config/config.local.json` 的 `upstream.url` 为真实入口，保留入口本身所需的路径前缀。确认 `hardware_device` 与核显设备一致。默认同时运行一个转码会话，FFmpeg 直接拉取原始流。可设置 `server.dashboard_password` 查看状态；该 Compose 以只读方式挂载配置，修改配置需在 NAS 文件中进行。
 4. 构建并运行：
 
 ```sh
@@ -60,3 +60,7 @@ docker compose -f docker/docker-compose.fnos.yml up -d --no-build
 用同一段视频依次测试原画 → 4 Mbps → 2 Mbps → 原画，并在每次切换后检查播放位置及状态后台/日志。原画可直放时应没有 NAS 转码进程；降低码率后应看到 `h264_vaapi`，画质变化后应重建会话，转回原画后应释放进程。再验证拖动、音轨选择和停止播放。
 
 此分支已增加协议与会话回归测试，但尚未在真实安卓客户端和 N5105 上联调。客户端可能直接拼接播放 URL；若没有重新请求 PlaybackInfo 或使用返回的本地候选 URL，仍可能需要额外适配。暂不承诺字幕烧录、HDR 色调映射、直播、DRM、多设备缺少 DeviceId 时的完全隔离。
+
+## 更新配置
+
+升级自上一版时，请使用新的示例配置：上游现在使用单个 `upstream.url` 字符串；旧的地址数组和下载加速字段不再接受，避免无效配置被忽略。

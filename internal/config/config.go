@@ -1,16 +1,16 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
-
-const maxDownloadWorkers = 2
 
 type Config struct {
 	Server    Server          `json:"server"`
@@ -28,8 +28,21 @@ type Server struct {
 }
 
 type Upstream struct {
-	URL  string   `json:"url,omitempty"`
-	URLs []string `json:"urls"`
+	URL string `json:"url"`
+}
+
+// Reject unsupported upstream fields instead of silently using the default
+// server when an obsolete configuration is loaded.
+func (u *Upstream) UnmarshalJSON(data []byte) error {
+	type upstreamAlias Upstream
+	next := upstreamAlias(*u)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&next); err != nil {
+		return err
+	}
+	*u = Upstream(next)
+	return nil
 }
 
 type Transcode struct {
@@ -39,10 +52,6 @@ type Transcode struct {
 	HardwareDecode          string        `json:"hardware_decode"`
 	HardwareDevice          string        `json:"hardware_device"`
 	MaxSessions             int           `json:"max_sessions"`
-	DownloadWorkers         int           `json:"download_workers"`
-	DownloadMode            string        `json:"download_mode"`
-	DownloadChunkMB         int           `json:"download_chunk_mb"`
-	DownloadBufferMB        int           `json:"download_buffer_mb"`
 	BufferPauseSeconds      int           `json:"buffer_pause_seconds"`
 	BufferResumeSeconds     int           `json:"buffer_resume_seconds"`
 	SegmentSeconds          int           `json:"segment_seconds"`
@@ -70,10 +79,6 @@ func (t Transcode) MarshalJSON() ([]byte, error) {
 		HardwareAcceleration    any    `json:"hardware_acceleration"`
 		HardwareDevice          string `json:"hardware_device"`
 		MaxSessions             int    `json:"max_sessions"`
-		DownloadWorkers         int    `json:"download_workers"`
-		DownloadMode            string `json:"download_mode"`
-		DownloadChunkMB         int    `json:"download_chunk_mb"`
-		DownloadBufferMB        int    `json:"download_buffer_mb"`
 		BufferPauseSeconds      int    `json:"buffer_pause_seconds"`
 		BufferResumeSeconds     int    `json:"buffer_resume_seconds"`
 		SegmentSeconds          int    `json:"segment_seconds"`
@@ -86,10 +91,6 @@ func (t Transcode) MarshalJSON() ([]byte, error) {
 		HardwareAcceleration:    hardwareDecode,
 		HardwareDevice:          t.HardwareDevice,
 		MaxSessions:             t.MaxSessions,
-		DownloadWorkers:         t.DownloadWorkers,
-		DownloadMode:            t.DownloadMode,
-		DownloadChunkMB:         t.DownloadChunkMB,
-		DownloadBufferMB:        t.DownloadBufferMB,
 		BufferPauseSeconds:      t.BufferPauseSeconds,
 		BufferResumeSeconds:     t.BufferResumeSeconds,
 		SegmentSeconds:          t.SegmentSeconds,
@@ -107,7 +108,9 @@ func (t *Transcode) UnmarshalJSON(data []byte) error {
 	}{
 		transcodeAlias: (*transcodeAlias)(t),
 	}
-	if err := json.Unmarshal(data, &aux); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&aux); err != nil {
 		return err
 	}
 	raw := aux.HardwareAcceleration
@@ -161,10 +164,6 @@ func Default() Config {
 			TempDir:                 "/var/lib/emby-transcoder/transcode",
 			HardwareDevice:          "/dev/dri/renderD128",
 			MaxSessions:             2,
-			DownloadWorkers:         1,
-			DownloadMode:            "parallel",
-			DownloadChunkMB:         8,
-			DownloadBufferMB:        64,
 			BufferPauseSeconds:      300,
 			BufferResumeSeconds:     120,
 			SegmentSeconds:          2,
@@ -221,11 +220,7 @@ func Save(path string, cfg Config) error {
 	if err := validateAndNormalize(&cfg); err != nil {
 		return err
 	}
-	persisted := cfg
-	if len(persisted.Upstream.URLs) > 0 {
-		persisted.Upstream.URL = ""
-	}
-	data, err := json.MarshalIndent(persisted, "", "  ")
+	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -266,42 +261,18 @@ func validateAndNormalize(cfg *Config) error {
 			return fmt.Errorf("clients[%d].mode must be auto or force", i)
 		}
 	}
-	if len(cfg.Upstream.URLs) == 0 && cfg.Upstream.URL != "" {
-		cfg.Upstream.URLs = []string{cfg.Upstream.URL}
-	}
+
 	normalize(cfg)
-	if cfg.Upstream.URL == "" {
-		return errors.New("upstream.url is required")
-	}
-	switch cfg.Transcode.DownloadMode {
-	case "parallel", "failover":
-	default:
-		return fmt.Errorf("transcode.download_mode must be parallel or failover, got %q", cfg.Transcode.DownloadMode)
+	endpoint, err := url.Parse(cfg.Upstream.URL)
+	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Host == "" || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+		return errors.New("upstream.url must be an absolute http(s) URL without a query or fragment")
 	}
 	return nil
 }
 
 func normalize(cfg *Config) {
 	cfg.Server.PublicURL = strings.TrimRight(cfg.Server.PublicURL, "/")
-	cfg.Upstream.URL = strings.TrimRight(cfg.Upstream.URL, "/")
-	var upstreamURLs []string
-	seenUpstreams := make(map[string]struct{}, len(cfg.Upstream.URLs))
-	for _, rawURL := range cfg.Upstream.URLs {
-		rawURL = strings.TrimRight(strings.TrimSpace(rawURL), "/")
-		if rawURL == "" {
-			continue
-		}
-		key := strings.ToLower(rawURL)
-		if _, ok := seenUpstreams[key]; ok {
-			continue
-		}
-		seenUpstreams[key] = struct{}{}
-		upstreamURLs = append(upstreamURLs, rawURL)
-	}
-	cfg.Upstream.URLs = upstreamURLs
-	if len(upstreamURLs) > 0 {
-		cfg.Upstream.URL = upstreamURLs[0]
-	}
+	cfg.Upstream.URL = strings.TrimRight(strings.TrimSpace(cfg.Upstream.URL), "/")
 	if cfg.Server.Listen == "" {
 		cfg.Server.Listen = ":8097"
 	}
@@ -318,22 +289,6 @@ func normalize(cfg *Config) {
 	}
 	if cfg.Transcode.MaxSessions <= 0 {
 		cfg.Transcode.MaxSessions = 2
-	}
-	if cfg.Transcode.DownloadWorkers <= 0 {
-		cfg.Transcode.DownloadWorkers = 1
-	}
-	if cfg.Transcode.DownloadWorkers > maxDownloadWorkers {
-		cfg.Transcode.DownloadWorkers = maxDownloadWorkers
-	}
-	cfg.Transcode.DownloadMode = strings.ToLower(strings.TrimSpace(cfg.Transcode.DownloadMode))
-	if cfg.Transcode.DownloadMode == "" {
-		cfg.Transcode.DownloadMode = "parallel"
-	}
-	if cfg.Transcode.DownloadChunkMB <= 0 {
-		cfg.Transcode.DownloadChunkMB = 8
-	}
-	if cfg.Transcode.DownloadBufferMB <= 0 {
-		cfg.Transcode.DownloadBufferMB = 64
 	}
 	if cfg.Transcode.BufferPauseSeconds <= 0 {
 		cfg.Transcode.BufferPauseSeconds = 300

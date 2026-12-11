@@ -34,7 +34,6 @@ type Options struct {
 	FFmpegPath            string
 	HardwareDecode        string
 	HardwareDevice        string
-	InputProxy            InputProxy
 	BufferPauseThreshold  time.Duration
 	BufferResumeThreshold time.Duration
 	SegmentDuration       time.Duration
@@ -138,14 +137,6 @@ type Runner interface {
 	Start(ctx context.Context, session *Session, request Request) (Process, error)
 }
 
-type InputProxy interface {
-	Register(rawURL string, headers http.Header) (string, func(), error)
-}
-
-type detailedInputProxy interface {
-	RegisterSource(id string, name string, generation uint64, rawURL string, headers http.Header) (string, func(), error)
-}
-
 type Manager struct {
 	mu                  sync.Mutex
 	options             Options
@@ -163,9 +154,8 @@ func NewManager(options Options) *Manager {
 			HardwareDevice: options.HardwareDevice,
 		}, options.HardwareProbe)
 		options.Runner = FFmpegRunner{
-			Path:       options.FFmpegPath,
-			Options:    ffmpegOptions,
-			InputProxy: options.InputProxy,
+			Path:    options.FFmpegPath,
+			Options: ffmpegOptions,
 		}
 	}
 	return &Manager{options: options, sessions: map[string]*Session{}, media: map[string]MediaInfo{}, vaapiEncodeFallback: map[string]bool{}}
@@ -185,9 +175,8 @@ func NewManagerStrict(options Options) (*Manager, error) {
 			logging.Infof("hardware transcode enabled pipeline=%s", ffmpegOptionsSummary(ffmpegOptions))
 		}
 		options.Runner = FFmpegRunner{
-			Path:       options.FFmpegPath,
-			Options:    ffmpegOptions,
-			InputProxy: options.InputProxy,
+			Path:    options.FFmpegPath,
+			Options: ffmpegOptions,
 		}
 	}
 	return &Manager{options: options, sessions: map[string]*Session{}, media: map[string]MediaInfo{}, vaapiEncodeFallback: map[string]bool{}}, nil
@@ -1170,9 +1159,8 @@ func durationToTicks(d time.Duration) int64 {
 }
 
 type FFmpegRunner struct {
-	Path       string
-	Options    FFmpegOptions
-	InputProxy InputProxy
+	Path    string
+	Options FFmpegOptions
 }
 
 type FFmpegOptions struct {
@@ -1422,27 +1410,7 @@ func (r FFmpegRunner) Start(ctx context.Context, session *Session, request Reque
 	}
 
 	options := effectiveFFmpegOptions(session, r.Options)
-	ffmpegRequest := request
-	releaseInput := func() {}
-	if r.InputProxy != nil {
-		var localURL string
-		var release func()
-		var err error
-		if detailed, ok := r.InputProxy.(detailedInputProxy); ok {
-			localURL, release, err = detailed.RegisterSource(session.ID, session.Media.Name, session.GenerationID, request.InputURL, request.Headers)
-		} else {
-			localURL, release, err = r.InputProxy.Register(request.InputURL, request.Headers)
-		}
-		if err != nil {
-			logging.Errorf("accelerated input unavailable id=%s err=%v fallback=direct", session.ID, err)
-		} else {
-			ffmpegRequest.InputURL = localURL
-			ffmpegRequest.Headers = nil
-			releaseInput = release
-			logging.Infof("accelerated input enabled id=%s source=%s", session.ID, redactURLString(request.InputURL))
-		}
-	}
-	args := buildFFmpegArgs(session, ffmpegRequest, options)
+	args := buildFFmpegArgs(session, request, options)
 	playlist := filepath.Join(session.Dir, "master.m3u8")
 	logPath := filepath.Join(session.Dir, "ffmpeg.log")
 	logging.Infof("transcode start id=%s segment=%d decode=%s audio_stream_index=%d audio_map=%s audio=optional-aac log=%s", session.ID, session.SegmentStartIndex, ffmpegOptionsSummary(options), request.AudioStreamIndex, audioMapArg(session, request), logPath)
@@ -1450,23 +1418,19 @@ func (r FFmpegRunner) Start(ctx context.Context, session *Session, request Reque
 	cmd := exec.CommandContext(ctx, r.Path, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		releaseInput()
 		return nil, fmt.Errorf("open ffmpeg stdin: %w", err)
 	}
 	progressOutput, err := cmd.StdoutPipe()
 	if err != nil {
-		releaseInput()
 		return nil, fmt.Errorf("open ffmpeg progress output: %w", err)
 	}
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		releaseInput()
 		return nil, fmt.Errorf("open ffmpeg log: %w", err)
 	}
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
-		releaseInput()
 		return nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
 	logging.Infof("ffmpeg started id=%s pid=%d decode=%s", session.ID, cmd.Process.Pid, ffmpegOptionsSummary(options))
@@ -1475,7 +1439,6 @@ func (r FFmpegRunner) Start(ctx context.Context, session *Session, request Reque
 	go func() {
 		err := cmd.Wait()
 		_ = logFile.Close()
-		releaseInput()
 		if err != nil {
 			logging.Infof("transcode exit id=%s err=%v", session.ID, err)
 			if archivedPath, archiveErr := archiveFailedTranscodeLog(session, logPath); archiveErr != nil {

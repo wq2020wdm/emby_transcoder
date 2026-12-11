@@ -6,9 +6,7 @@
     "debug": false
   },
   "upstream": {
-    "urls": [
-      "https://your-emby-server.example"
-    ]
+    "url": "https://your-emby-server.example"
   },
   "transcode": {
     "enabled": true,
@@ -17,10 +15,6 @@
     "hardware_acceleration": true,
     "hardware_device": "/dev/dri/renderD128",
     "max_sessions": 1,
-    "download_workers": 1,
-    "download_mode": "parallel",
-    "download_chunk_mb": 8,
-    "download_buffer_mb": 64,
     "buffer_pause_seconds": 300,
     "buffer_resume_seconds": 120,
     "segment_seconds": 2,

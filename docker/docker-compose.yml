@@ -1,9 +1,11 @@
 services:
   emby-transcoder:
-    image: tces1/emby_transcoder:latest
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: emby-transcoder:client-quality
     container_name: emby-transcoder
     restart: unless-stopped
-    privileged: true
     ports:
       - "8097:8097"
     devices:

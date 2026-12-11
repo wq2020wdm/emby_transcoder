@@ -58,17 +58,6 @@ func TestDefaultConfigIsUsable(t *testing.T) {
 	if cfg.Transcode.MaxSessions != 2 {
 		t.Fatalf("max sessions = %d", cfg.Transcode.MaxSessions)
 	}
-	if cfg.Transcode.DownloadWorkers != 1 || cfg.Transcode.DownloadChunkMB != 8 || cfg.Transcode.DownloadBufferMB != 64 {
-		t.Fatalf(
-			"download defaults = workers:%d chunk_mb:%d buffer_mb:%d",
-			cfg.Transcode.DownloadWorkers,
-			cfg.Transcode.DownloadChunkMB,
-			cfg.Transcode.DownloadBufferMB,
-		)
-	}
-	if cfg.Transcode.DownloadMode != "parallel" {
-		t.Fatalf("download mode = %q", cfg.Transcode.DownloadMode)
-	}
 	if cfg.Transcode.BufferPauseSeconds != 300 {
 		t.Fatalf("buffer pause seconds = %d", cfg.Transcode.BufferPauseSeconds)
 	}
@@ -90,8 +79,8 @@ func TestLoadMergesJSONOverDefaults(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	err := os.WriteFile(path, []byte(`{
 		"server": {"listen": ":9000", "dashboard_password": "status-secret", "debug": true},
-		"upstream": {"urls": ["http://emby.local:8096/", "http://emby-backup.local:8096", "http://emby.local:8096/"]},
-		"transcode": {"max_sessions": 4, "download_workers": 6, "download_chunk_mb": 4, "download_buffer_mb": 32, "buffer_pause_seconds": 600, "buffer_resume_seconds": 90, "segment_seconds": 2, "segment_retention_seconds": 180},
+		"upstream": {"url": "http://emby.local:8096/"},
+		"transcode": {"max_sessions": 4, "buffer_pause_seconds": 600, "buffer_resume_seconds": 90, "segment_seconds": 2, "segment_retention_seconds": 180},
 		"clients": [{"name": "yamby", "match": ["Yamby"], "transcode": true}]
 	}`), 0o600)
 	if err != nil {
@@ -112,22 +101,11 @@ func TestLoadMergesJSONOverDefaults(t *testing.T) {
 	if cfg.Upstream.URL != "http://emby.local:8096" {
 		t.Fatalf("upstream url = %q", cfg.Upstream.URL)
 	}
-	if len(cfg.Upstream.URLs) != 2 || cfg.Upstream.URLs[1] != "http://emby-backup.local:8096" {
-		t.Fatalf("upstream urls = %v", cfg.Upstream.URLs)
-	}
 	if cfg.Transcode.FFmpegPath == "" {
 		t.Fatal("ffmpeg path should be preserved from defaults")
 	}
 	if cfg.Transcode.MaxSessions != 4 {
 		t.Fatalf("max sessions = %d", cfg.Transcode.MaxSessions)
-	}
-	if cfg.Transcode.DownloadWorkers != 2 || cfg.Transcode.DownloadChunkMB != 4 || cfg.Transcode.DownloadBufferMB != 32 {
-		t.Fatalf(
-			"download config = workers:%d chunk_mb:%d buffer_mb:%d",
-			cfg.Transcode.DownloadWorkers,
-			cfg.Transcode.DownloadChunkMB,
-			cfg.Transcode.DownloadBufferMB,
-		)
 	}
 	if cfg.Transcode.BufferPauseSeconds != 600 || cfg.Transcode.BufferResumeSeconds != 90 {
 		t.Fatalf("buffer thresholds = %d/%d", cfg.Transcode.BufferPauseSeconds, cfg.Transcode.BufferResumeSeconds)
@@ -152,7 +130,7 @@ func TestLoadMergesJSONOverDefaults(t *testing.T) {
 func TestSaveAndParseConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	cfg := config.Default()
-	cfg.Upstream.URLs = []string{"https://one.example/", "https://two.example"}
+	cfg.Upstream.URL = "https://emby.example/"
 	cfg.Server.DashboardPassword = "secret"
 
 	if err := config.Save(path, cfg); err != nil {
@@ -166,14 +144,14 @@ func TestSaveAndParseConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(parsed.Upstream.URLs) != 2 || parsed.Upstream.URL != "https://one.example" {
+	if parsed.Upstream.URL != "https://emby.example" {
 		t.Fatalf("upstreams = %+v", parsed.Upstream)
 	}
 	if parsed.Server.DashboardPassword != "secret" {
 		t.Fatalf("dashboard password = %q", parsed.Server.DashboardPassword)
 	}
-	if strings.Contains(string(data), `"url":`) {
-		t.Fatalf("saved config contains redundant legacy upstream.url: %s", data)
+	if !strings.Contains(string(data), `"url": "https://emby.example"`) {
+		t.Fatalf("saved config is missing the single upstream URL: %s", data)
 	}
 	if !strings.Contains(string(data), `"hardware_acceleration": false`) ||
 		strings.Contains(string(data), `"hardware_decode"`) {
@@ -181,13 +159,20 @@ func TestSaveAndParseConfig(t *testing.T) {
 	}
 }
 
-func TestParseRejectsInvalidDownloadMode(t *testing.T) {
-	_, err := config.Parse([]byte(`{
-		"upstream": {"urls": ["http://upstream.local"]},
-		"transcode": {"download_mode": "invalid"}
-	}`))
-	if err == nil {
-		t.Fatal("expected invalid download mode to fail")
+func TestParseRejectsUnsupportedUpstreamConfiguration(t *testing.T) {
+	for _, input := range []string{
+		`{"upstream":{"url":""}}`,
+		`{"upstream":{"url":"ftp://emby.example"}}`,
+		`{"upstream":{"url":"https://emby.example?token=example"}}`,
+		`{"upstream":{"urls":["https://emby.example"]}}`,
+		`{"transcode":{"download_workers":2}}`,
+		`{"transcode":{"download_mode":"parallel"}}`,
+		`{"transcode":{"download_chunk_mb":8}}`,
+		`{"transcode":{"download_buffer_mb":64}}`,
+	} {
+		if _, err := config.Parse([]byte(input)); err == nil {
+			t.Fatalf("unsupported configuration accepted: %s", input)
+		}
 	}
 }
 
@@ -208,9 +193,6 @@ func TestLoadSupportsVAAPIHardwareDecode(t *testing.T) {
 
 	if cfg.Transcode.HardwareDecode != "vaapi" {
 		t.Fatalf("hardware decode = %q", cfg.Transcode.HardwareDecode)
-	}
-	if len(cfg.Upstream.URLs) != 1 || cfg.Upstream.URLs[0] != "http://emby.local:8096" {
-		t.Fatalf("legacy upstream url was not migrated: %+v", cfg.Upstream)
 	}
 	if cfg.Transcode.HardwareDevice != "/dev/dri/renderD128" {
 		t.Fatalf("hardware device = %q", cfg.Transcode.HardwareDevice)
@@ -260,7 +242,7 @@ func TestSaveWritesVAAPIHardwareDecodeAsBooleanTrue(t *testing.T) {
 func TestLoadSupportsBooleanTrueHardwareDecode(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	err := os.WriteFile(path, []byte(`{
-		"upstream": {"urls": ["http://upstream.local"]},
+		"upstream": {"url": "http://upstream.local"},
 		"transcode": {"hardware_acceleration": true}
 	}`), 0o600)
 	if err != nil {

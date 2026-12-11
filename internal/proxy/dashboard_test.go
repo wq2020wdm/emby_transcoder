@@ -39,8 +39,8 @@ func TestDashboardRequiresPasswordAuthentication(t *testing.T) {
 
 }
 
-func TestDashboardIncludesRouteDiagnostics(t *testing.T) {
-	for _, expected := range []string{"URL 可用性", "URL Availability", "route_checks", "竞速取消", "最终域名重复", "服务配置", "Service Configuration", "restartService"} {
+func TestDashboardShowsTranscodingControls(t *testing.T) {
+	for _, expected := range []string{"转码缓冲", "Transcode Buffer", "HLS 上传", "服务配置", "Service Configuration", "restartService"} {
 		if !strings.Contains(dashboardHTML, expected) {
 			t.Fatalf("dashboard is missing %q", expected)
 		}
@@ -72,10 +72,10 @@ func TestDashboardLoginCreatesOpaqueSessionAndServesStatus(t *testing.T) {
 	pageRequest.AddCookie(sessionCookie)
 	page := httptest.NewRecorder()
 	server.ServeHTTP(page, pageRequest)
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "转码状态机") {
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "NAS 转码") {
 		t.Fatalf("dashboard status=%d body=%s", page.Code, page.Body.String())
 	}
-	if !strings.Contains(page.Body.String(), "下载缓存") || !strings.Contains(page.Body.String(), "转码缓冲") {
+	if !strings.Contains(page.Body.String(), "HLS 上传") || !strings.Contains(page.Body.String(), "转码缓冲") {
 		t.Fatalf("dashboard missing buffer charts: %s", page.Body.String())
 	}
 	if !strings.Contains(page.Body.String(), "转码中") || !strings.Contains(page.Body.String(), "空闲") {
@@ -92,7 +92,7 @@ func TestDashboardLoginCreatesOpaqueSessionAndServesStatus(t *testing.T) {
 	if status.Code != http.StatusOK {
 		t.Fatalf("status API code = %d body=%s", status.Code, status.Body.String())
 	}
-	if !strings.Contains(status.Body.String(), `"workers"`) || !strings.Contains(status.Body.String(), `"sessions"`) {
+	if !strings.Contains(status.Body.String(), `"sessions"`) || strings.Contains(status.Body.String(), `"workers"`) || strings.Contains(status.Body.String(), `"route_checks"`) {
 		t.Fatalf("status API body = %s", status.Body.String())
 	}
 }
@@ -133,8 +133,7 @@ func TestDashboardConfigSaveAndRestart(t *testing.T) {
 
 	edited := server.cfg
 	edited.Server.DashboardPassword = ""
-	edited.Upstream.URL = ""
-	edited.Upstream.URLs = []string{"https://updated.example"}
+	edited.Upstream.URL = "https://updated.example"
 	body, err := json.Marshal(edited)
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +158,7 @@ func TestDashboardConfigSaveAndRestart(t *testing.T) {
 	server.ServeHTTP(refreshResponse, refreshRequest)
 	if refreshResponse.Code != http.StatusOK ||
 		!strings.Contains(refreshResponse.Body.String(), "https://updated.example") ||
-		strings.Contains(refreshResponse.Body.String(), `"url":`) {
+		!strings.Contains(refreshResponse.Body.String(), `"url":`) {
 		t.Fatalf("refreshed config status=%d body=%s", refreshResponse.Code, refreshResponse.Body.String())
 	}
 
@@ -249,7 +248,6 @@ func newDashboardTestServer(t *testing.T, password string) *Server {
 	t.Helper()
 	cfg := config.Default()
 	cfg.Server.DashboardPassword = password
-	cfg.Transcode.DownloadWorkers = 2
 	return &Server{
 		cfg:              cfg,
 		transcodeManager: transcode.NewManager(transcode.Options{}),
