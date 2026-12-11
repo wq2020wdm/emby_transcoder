@@ -84,11 +84,18 @@ func NewWithTransport(cfg config.Config, transport http.RoundTripper) (*Server, 
 		req.Host = upstream.Host
 	}
 	proxy.Transport = transport
-	proxy.ModifyResponse = localCapabilityResponse(cfg)
+	capabilityResponse := localCapabilityResponse(cfg)
+	statsResponse := localSessionStatsResponse(manager)
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if err := capabilityResponse(resp); err != nil {
+			return err
+		}
+		return statsResponse(resp)
+	}
 	oldDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		oldDirector(req)
-		if localCapabilityRequest(cfg, req) {
+		if localCapabilityRequest(cfg, req) || isSessionsRequest(req) {
 			req.Header.Set("Accept-Encoding", "identity")
 		}
 	}
@@ -262,6 +269,7 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			for _, source := range report.Sources {
 				mediaInfo := transcode.MediaInfo{
 					OwnerID:       localOwner(r, result.Mode),
+					StatsOwnerID:  clientOwner(r),
 					ItemID:        itemID,
 					SourceID:      source.ID,
 					InputURL:      s.originalMediaURL(resp.Request, itemID, source, r, result.Mode),

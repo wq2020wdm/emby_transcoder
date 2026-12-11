@@ -45,6 +45,11 @@ func TestMobileQualityWithRealFFmpeg(t *testing.T) {
 			io.WriteString(w, `{"PlaySessionId":"play1","MediaSources":[{"Id":"s1","Container":"mp4","Bitrate":8000000,"RunTimeTicks":80000000,"SupportsDirectPlay":true,"SupportsDirectStream":true,"MediaStreams":[{"Type":"Video","Codec":"h264","Width":960,"Height":540},{"Type":"Audio","Index":1,"Codec":"aac","Channels":1}]}]}`)
 			return
 		}
+		if r.URL.Path == "/Sessions" {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, strings.ReplaceAll(localStatsSession, "source1", "s1"))
+			return
+		}
 		if r.URL.Path == "/Sessions/Playing" {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -110,6 +115,22 @@ func TestMobileQualityWithRealFFmpeg(t *testing.T) {
 	if len(result.Streams) == 0 || result.Streams[0].CodecName != "h264" || result.Streams[0].Width != 640 || result.Streams[0].Height != 360 {
 		t.Fatalf("HLS output: %s", output)
 	}
+	assertOutputStats := func(wantVideo, wantAudio float64) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, qualityRequest("GET", "/Sessions?deviceId=phone", ""))
+		var sessions []struct {
+			TranscodingInfo map[string]any
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &sessions); err != nil || len(sessions) != 1 {
+			t.Fatalf("session stats: %d %s", w.Code, w.Body)
+		}
+		info := sessions[0].TranscodingInfo
+		if info["VideoCodec"] != "h264" || info["AudioCodec"] != "aac" || info["VideoBitrate"] != wantVideo || info["AudioBitrate"] != wantAudio || info["Bitrate"] != wantVideo+wantAudio {
+			t.Fatalf("output stats do not match encoder settings: %v", info)
+		}
+	}
+	assertOutputStats(840000, 160000)
 	local, _ = playback(500_000)
 	w = httptest.NewRecorder()
 	s.ServeHTTP(w, qualityRequest("GET", local, ""))
@@ -120,6 +141,7 @@ func TestMobileQualityWithRealFFmpeg(t *testing.T) {
 	if !ok || second.GenerationID == first.GenerationID || second.Quality.VideoBitrate != 400000 {
 		t.Fatal("quality change failed to restart encoder")
 	}
+	assertOutputStats(400000, 100000)
 	w = httptest.NewRecorder()
 	s.ServeHTTP(w, qualityRequest("POST", "/Sessions/Playing", `{"ItemId":"movie","PlayMethod":"DirectPlay"}`))
 	if _, ok := s.transcodeManager.Get(id); ok {

@@ -254,6 +254,9 @@ func hlsTimeValue(segmentTicks int64) string {
 }
 
 type MediaInfo struct {
+	// StatsOwnerID associates output statistics with the PlaybackInfo token and
+	// device without changing OwnerID's legacy local playback authorization.
+	StatsOwnerID  string
 	OwnerID       string
 	ItemID        string
 	SourceID      string
@@ -342,7 +345,7 @@ func (info MediaInfo) Summary() string {
 }
 
 func (info MediaInfo) IsZero() bool {
-	return info.OwnerID == "" && info.ItemID == "" &&
+	return info.StatsOwnerID == "" && info.OwnerID == "" && info.ItemID == "" &&
 		info.SourceID == "" &&
 		info.InputURL == "" &&
 		info.Name == "" &&
