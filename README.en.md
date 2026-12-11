@@ -1,5 +1,7 @@
 # Emby-Transcoder
 
+This fork adds an `auto` client mode that preserves direct playback and selects local transcoding when the client requests a lower bitrate/resolution or cannot direct play. Existing force mode remains available. See [client quality switching and fnOS deployment](docs/client-quality.md) for the N5105 Compose template and validation steps. Real Android client and N5105 hardware integration still requires testing.
+
 [中文](README.md)
 
 [![Docker Image](https://github.com/tces1/emby_transcoder/actions/workflows/docker-image.yml/badge.svg)](https://github.com/tces1/emby_transcoder/actions/workflows/docker-image.yml)

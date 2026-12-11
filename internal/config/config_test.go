@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,33 @@ import (
 
 	"emby-transcoder/internal/config"
 )
+
+func TestClientQualityModeValidationAndPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"clients":[{"name":"mobile","match":["Emby for Android"],"transcode":true,"mode":"AUTO","expose_local_transcoding":true}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Clients[0].Mode != "auto" {
+		t.Fatal("mode not normalized")
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"mode":"auto"`) || !strings.Contains(string(data), `"expose_local_transcoding":true`) {
+		t.Fatalf("client options lost: %s", data)
+	}
+	if err := os.WriteFile(path, []byte(`{"clients":[{"mode":"typo"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(path); err == nil {
+		t.Fatal("unknown mode accepted")
+	}
+}
 
 func TestDefaultConfigIsUsable(t *testing.T) {
 	cfg := config.Default()

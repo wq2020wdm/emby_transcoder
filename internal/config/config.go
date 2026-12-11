@@ -141,6 +141,10 @@ type ClientProfile struct {
 	Name      string   `json:"name"`
 	Match     []string `json:"match"`
 	Transcode bool     `json:"transcode"`
+	// Empty preserves the original force-transcode behavior.
+	Mode string `json:"mode,omitempty"`
+	// Advertise the proxy's own transcoding capability to this client only.
+	ExposeLocalTranscoding bool `json:"expose_local_transcoding,omitempty"`
 }
 
 func Default() Config {
@@ -169,6 +173,7 @@ func Default() Config {
 		},
 		Clients: []ClientProfile{
 			{Name: "emby_android_tv", Match: []string{"Emby for Android TV", "Android TV"}, Transcode: true},
+			{Name: "emby_android_mobile", Match: []string{"Emby for Android", "Emby Android"}, Transcode: true, Mode: "auto", ExposeLocalTranscoding: true},
 			{Name: "yamby_tv", Match: []string{"Yamby"}, Transcode: true},
 			{Name: "senplayer_macos", Match: []string{"SenPlayer"}, Transcode: false},
 		},
@@ -254,6 +259,13 @@ func Save(path string, cfg Config) error {
 }
 
 func validateAndNormalize(cfg *Config) error {
+	for i := range cfg.Clients {
+		profile := &cfg.Clients[i]
+		profile.Mode = strings.ToLower(strings.TrimSpace(profile.Mode))
+		if profile.Mode != "" && profile.Mode != "force" && profile.Mode != "auto" {
+			return fmt.Errorf("clients[%d].mode must be auto or force", i)
+		}
+	}
 	if len(cfg.Upstream.URLs) == 0 && cfg.Upstream.URL != "" {
 		cfg.Upstream.URLs = []string{cfg.Upstream.URL}
 	}

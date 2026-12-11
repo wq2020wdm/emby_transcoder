@@ -204,7 +204,7 @@ func (h Handler) sessionForSegment(id string, segmentIndex int, name string, r *
 			traceSwitch("segment_decision id=%s file=%s segment=%d decision=restart reason=input_changed old_input=%s new_input=%s elapsed=%s", id, name, segmentIndex, redactURLString(session.InputURL), redactURLString(inputURL), time.Since(requestStarted))
 		case session.AudioStreamIndex != request.AudioStreamIndex:
 			traceSwitch("segment_decision id=%s file=%s segment=%d decision=restart reason=audio_changed old_audio=%d new_audio=%d elapsed=%s", id, name, segmentIndex, session.AudioStreamIndex, request.AudioStreamIndex, time.Since(requestStarted))
-		case segmentReusable(session, segmentIndex, name):
+		case session.Quality == request.Quality && segmentReusable(session, segmentIndex, name):
 			traceSwitch("segment_decision id=%s file=%s segment=%d decision=hit session_start=%d dir=%s elapsed=%s", id, name, segmentIndex, session.SegmentStartIndex, session.Dir, time.Since(requestStarted))
 			h.Manager.RecordSegmentRequest(id, segmentIndex)
 			return session, nil
@@ -362,10 +362,15 @@ func requestFromHTTP(id string, inputURL string, r *http.Request) Request {
 	if playSessionID == "" {
 		playSessionID = query.Get("CurrentPlaySessionId")
 	}
+	itemID := query.Get("ItemId")
+	if itemID == "" {
+		itemID = id
+	}
 	return Request{
+		Quality:                 qualityFromQuery(query),
 		InputURL:                inputURL,
 		Headers:                 r.Header,
-		ItemID:                  id,
+		ItemID:                  itemID,
 		MediaSourceID:           query.Get("MediaSourceId"),
 		PlaySessionID:           playSessionID,
 		UpstreamPlaySessionID:   playSessionIDFromURL(inputURL),

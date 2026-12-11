@@ -1,0 +1,15 @@
+services:
+  emby-transcoder:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: emby-transcoder:client-quality
+    container_name: emby-transcoder
+    restart: unless-stopped
+    ports:
+      - "8097:8097"
+    devices:
+      - /dev/dri:/dev/dri
+    volumes:
+      - ./config/config.local.json:/app/config/config.json:ro
+      - ./data/transcode:/var/lib/emby-transcoder/transcode

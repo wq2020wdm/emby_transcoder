@@ -1,6 +1,7 @@
 package emby
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -47,6 +48,7 @@ type SourceReport struct {
 	BeforeDirectStreamURL    string
 	BeforeTranscodingURL     string
 	AfterTranscodingURL      string
+	LocalRequired            bool
 }
 
 type AudioStreamReport struct {
@@ -59,6 +61,12 @@ type AudioStreamReport struct {
 }
 
 func RewritePlaybackInfoWithReport(body []byte, itemID string, publicURL string, rawQuery ...string) ([]byte, bool, RewriteReport, error) {
+	return RewritePlaybackInfoForClient(body, itemID, publicURL, "force", "", firstRawQuery(rawQuery))
+}
+
+// RewritePlaybackInfoForClient preserves direct playback in auto mode and
+// advertises a local HLS alternative. Legacy callers keep force mode.
+func RewritePlaybackInfoForClient(body []byte, itemID, publicURL, mode, clientKey, rawQuery string) ([]byte, bool, RewriteReport, error) {
 	report := RewriteReport{ItemID: itemID}
 	var root map[string]any
 	if err := json.Unmarshal(body, &root); err != nil {
@@ -70,21 +78,49 @@ func RewritePlaybackInfoWithReport(body []byte, itemID string, publicURL string,
 		return body, false, report, nil
 	}
 
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, false, report, err
+	}
+	if mode == "auto" && (clientKey == "" || explicitlyFalse(query, "EnableTranscoding")) {
+		return body, false, report, nil
+	}
+	if code := stringValue(root, "ErrorCode"); code != "" && code != "NoCompatibleStream" {
+		return body, false, report, nil
+	}
+	if !query.Has("PlaySessionId") && stringValue(root, "PlaySessionId") != "" {
+		query.Set("PlaySessionId", stringValue(root, "PlaySessionId"))
+	}
 	changed := false
+	required := false
 	for index, rawSource := range rawSources {
 		source, ok := rawSource.(map[string]any)
 		if !ok {
 			continue
 		}
+		if mode == "auto" && (boolValue(source, "IsInfiniteStream") || boolValue(source, "RequiresOpening")) {
+			continue
+		}
 		sourceID, _ := source["Id"].(string)
 		sessionID := SessionID(itemID, sourceID, index)
+		localRequired := mode != "auto" || needsLocalTranscode(source, query)
+		sourceQuery := make(url.Values)
+		for key, values := range query {
+			sourceQuery[key] = append([]string(nil), values...)
+		}
+		if mode == "auto" {
+			sum := sha256.Sum256([]byte(clientKey + "\x00" + sourceID))
+			sessionID = fmt.Sprintf("%s-%x", sessionID, sum[:10])
+			sourceQuery.Set("ItemId", itemID)
+			sourceQuery.Set("MediaSourceId", sourceID)
+		}
 		beforeDirectPlay, _ := source["SupportsDirectPlay"].(bool)
 		beforeTranscode, _ := source["SupportsTranscoding"].(bool)
 		beforeDirectStreamURL, _ := source["DirectStreamUrl"].(string)
 		beforeTranscodingURL, _ := source["TranscodingUrl"].(string)
 		sourceReport := sourceReportFromMap(source)
 		transcodeURL := fmt.Sprintf("/streambridge/transcode/%s/master.m3u8", sessionID)
-		if enrichedQuery := transcodeQueryForSource(firstRawQuery(rawQuery), sourceID, sourceReport); enrichedQuery != "" {
+		if enrichedQuery := transcodeQueryForSource(sourceQuery.Encode(), sourceID, sourceReport); enrichedQuery != "" {
 			transcodeURL += "?" + enrichedQuery
 		}
 		sourceReport.Index = index
@@ -121,21 +157,30 @@ func RewritePlaybackInfoWithReport(body []byte, itemID string, publicURL string,
 			BeforeDirectStreamURL:    sourceReport.BeforeDirectStreamURL,
 			BeforeTranscodingURL:     sourceReport.BeforeTranscodingURL,
 			AfterTranscodingURL:      sourceReport.AfterTranscodingURL,
+			LocalRequired:            localRequired,
 		})
 
-		source["SupportsDirectPlay"] = false
-		source["SupportsDirectStream"] = false
+		if localRequired {
+			source["SupportsDirectPlay"] = false
+			source["SupportsDirectStream"] = false
+			source["DirectStreamUrl"] = transcodeURL
+			required = true
+		}
 		source["SupportsTranscoding"] = true
 		source["TranscodingUrl"] = transcodeURL
 		source["TranscodingContainer"] = "ts"
 		source["TranscodingSubProtocol"] = "hls"
-		source["Protocol"] = "Http"
-		source["DirectStreamUrl"] = transcodeURL
+		if localRequired {
+			source["Protocol"] = "Http"
+		}
 		changed = true
 	}
 
 	if !changed {
 		return body, false, report, nil
+	}
+	if required {
+		delete(root, "ErrorCode")
 	}
 	out, err := json.Marshal(root)
 	if err != nil {

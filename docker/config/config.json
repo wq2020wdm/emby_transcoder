@@ -30,17 +30,34 @@
   "clients": [
     {
       "name": "emby_android_tv",
-      "match": ["Emby for Android TV", "Android TV"],
+      "match": [
+        "Emby for Android TV",
+        "Android TV"
+      ],
       "transcode": true
     },
     {
+      "name": "emby_android_mobile",
+      "match": [
+        "Emby for Android",
+        "Emby Android"
+      ],
+      "transcode": true,
+      "mode": "auto",
+      "expose_local_transcoding": true
+    },
+    {
       "name": "yamby_tv",
-      "match": ["Yamby"],
+      "match": [
+        "Yamby"
+      ],
       "transcode": true
     },
     {
       "name": "senplayer_macos",
-      "match": ["SenPlayer"],
+      "match": [
+        "SenPlayer"
+      ],
       "transcode": false
     }
   ]

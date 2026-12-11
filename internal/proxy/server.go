@@ -22,7 +22,6 @@ import (
 	"emby-transcoder/internal/emby"
 	"emby-transcoder/internal/inputproxy"
 	"emby-transcoder/internal/logging"
-	"emby-transcoder/internal/policy"
 	"emby-transcoder/internal/transcode"
 )
 
@@ -127,6 +126,14 @@ func NewWithTransport(cfg config.Config, transport http.RoundTripper) (*Server, 
 		req.Host = upstream.Host
 	}
 	proxy.Transport = apiTransport
+	proxy.ModifyResponse = localCapabilityResponse(cfg)
+	oldDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		oldDirector(req)
+		if localCapabilityRequest(cfg, req) {
+			req.Header.Set("Accept-Encoding", "identity")
+		}
+	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 	}
@@ -156,6 +163,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if normalizedPath, ok := normalizeTranscodePath(r.URL.Path); ok {
+		id := strings.SplitN(strings.TrimPrefix(normalizedPath, "/streambridge/transcode/"), "/", 2)[0]
+		if info, known := s.transcodeManager.MediaInfo(id); known && info.OwnerID != "" && info.OwnerID != clientOwner(r) {
+			http.Error(w, "local playback belongs to a different client", http.StatusForbidden)
+			return
+		}
 		logging.Debugf("transcode request method=%s path=%s remote=%s", r.Method, redactURLString(r.URL.String()), r.RemoteAddr)
 		transcodeReq := r.Clone(r.Context())
 		transcodeURL := *r.URL
@@ -177,7 +189,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.reverseProxy.ServeHTTP(w, r)
 			return
 		}
-		result := policy.ShouldTranscode(r.Header, s.cfg.Clients)
+		result := s.clientPolicy(r)
 		if result.Enabled {
 			logging.Infof(
 				"playbackinfo request item=%s profile=%s ua=%q query=%s token=%t",
@@ -217,6 +229,7 @@ func (s *Server) observePlaybackCheckIn(kind string, r *http.Request) {
 		logging.Debugf("playback checkin ignored kind=%s path=%s", kind, r.URL.Path)
 		return
 	}
+	event.OwnerID = clientOwner(r)
 
 	switch kind {
 	case "stopped":
@@ -224,6 +237,12 @@ func (s *Server) observePlaybackCheckIn(kind string, r *http.Request) {
 		logging.Infof("playback stopped item=%s stopped_sessions=%d", event.ItemID, stopped)
 		logging.Debugf("playback stopped detail item=%s play_session=%s stopped_sessions=%d", event.ItemID, event.PlaySessionID, stopped)
 	case "playing", "progress":
+		if kind == "playing" {
+			var playback struct{ PlayMethod string }
+			if json.Unmarshal(body, &playback) == nil && (playback.PlayMethod == "DirectPlay" || playback.PlayMethod == "DirectStream") {
+				s.transcodeManager.StopOwner(clientOwner(r))
+			}
+		}
 		updated := s.transcodeManager.RecordProgress(event)
 		logging.Debugf("playback %s item=%s play_session=%s position_ticks=%d paused=%t updated_sessions=%d", kind, event.ItemID, event.PlaySessionID, event.PositionTicks, event.IsPaused, updated)
 	}
@@ -236,6 +255,15 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	playbackQuery, err := emby.PlaybackQuery(authAwareQuery(r), body)
+	if err != nil {
+		http.Error(w, "invalid playback options", http.StatusBadRequest)
+		return
+	}
+	result := s.clientPolicy(r)
+	if !playbackQuery.Has("DeviceId") && clientDeviceID(r) != "" {
+		playbackQuery.Set("DeviceId", clientDeviceID(r))
+	}
 	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, s.upstreamURL(r.URL), bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -262,8 +290,8 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	copyHeaders(w.Header(), resp.Header)
 	itemID := itemIDFromPlaybackPath(r.URL.Path)
 	publicURL := s.publicURL(r)
-	if strings.Contains(resp.Header.Get("Content-Type"), "application/json") && itemID != "" {
-		rewritten, changed, report, err := emby.RewritePlaybackInfoWithReport(respBody, itemID, publicURL, authAwareRawQuery(r))
+	if resp.StatusCode == http.StatusOK && strings.Contains(resp.Header.Get("Content-Type"), "application/json") && itemID != "" {
+		rewritten, changed, report, err := emby.RewritePlaybackInfoForClient(respBody, itemID, publicURL, result.Mode, clientOwner(r), playbackQuery.Encode())
 		if err != nil {
 			logging.Errorf("playbackinfo rewrite error item=%s err=%v", itemID, err)
 		}
@@ -271,12 +299,15 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			respBody = rewritten
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Del("Content-Length")
+			w.Header().Del("ETag")
+			w.Header().Set("Cache-Control", "no-store")
 			logging.Infof("playbackinfo rewritten item=%s sources=%d", itemID, len(report.Sources))
 			for _, source := range report.Sources {
 				mediaInfo := transcode.MediaInfo{
+					OwnerID:       localOwner(r, result.Mode),
 					ItemID:        itemID,
 					SourceID:      source.ID,
-					InputURL:      resolveMediaInputURL(resp.Request, s.upstream, source.BeforeDirectStreamURL),
+					InputURL:      s.originalMediaURL(resp.Request, itemID, source, r, result.Mode),
 					Name:          source.Name,
 					Path:          source.Path,
 					Container:     source.Container,
@@ -303,13 +334,14 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				}
 				s.transcodeManager.RememberMedia(source.SessionID, mediaInfo)
 				logging.Infof(
-					"playbackinfo source item=%s session=%s index=%d source_id=%q direct=%t transcode=%t after=%s",
+					"playbackinfo source item=%s session=%s index=%d source_id=%q direct=%t transcode=%t local_required=%t after=%s",
 					itemID,
 					source.SessionID,
 					source.Index,
 					source.ID,
 					source.BeforeSupportsDirectPlay,
 					source.BeforeSupportsTranscode,
+					source.LocalRequired,
 					redactURLString(source.AfterTranscodingURL),
 				)
 				logging.Debugf(

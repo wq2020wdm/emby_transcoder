@@ -1,0 +1,42 @@
+{
+  "server": {
+    "listen": ":8097",
+    "public_url": "",
+    "dashboard_password": "",
+    "debug": false
+  },
+  "upstream": {
+    "urls": [
+      "https://your-emby-server.example"
+    ]
+  },
+  "transcode": {
+    "enabled": true,
+    "ffmpeg_path": "/usr/bin/ffmpeg",
+    "temp_dir": "/var/lib/emby-transcoder/transcode",
+    "hardware_acceleration": true,
+    "hardware_device": "/dev/dri/renderD128",
+    "max_sessions": 1,
+    "download_workers": 1,
+    "download_mode": "parallel",
+    "download_chunk_mb": 8,
+    "download_buffer_mb": 64,
+    "buffer_pause_seconds": 300,
+    "buffer_resume_seconds": 120,
+    "segment_seconds": 2,
+    "segment_retention_seconds": 300,
+    "idle_timeout_seconds": 60
+  },
+  "clients": [
+    {
+      "name": "emby_android_mobile",
+      "match": [
+        "Emby for Android",
+        "Emby Android"
+      ],
+      "transcode": true,
+      "mode": "auto",
+      "expose_local_transcoding": true
+    }
+  ]
+}

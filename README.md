@@ -1,5 +1,7 @@
 # Emby-Transcoder
 
+本 Fork 新增安卓客户端按画质请求决定是否使用 NAS 转码的 `auto` 模式，以及飞牛/N5105 部署模板。原画可直放时保留直放，降低码率时使用本地 FFmpeg；原项目的强制转码模式继续可用。部署和验证方法见 [客户端画质切换与飞牛部署](docs/client-quality.md)。真实安卓客户端与 N5105 硬件联调尚待验证。
+
 [English](README.en.md)
 
 [![Docker Image](https://github.com/tces1/emby_transcoder/actions/workflows/docker-image.yml/badge.svg)](https://github.com/tces1/emby_transcoder/actions/workflows/docker-image.yml)

@@ -1,63 +1,50 @@
-name: docker-image
+name: verify-and-build
 
 on:
   push:
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
-  group: docker-image-${{ github.ref == 'refs/heads/main' && 'latest' || 'test' }}
+  group: verify-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  GHCR_IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/emby_transcoder
-  DOCKERHUB_IMAGE_NAME: tces1/emby_transcoder
-
 jobs:
-  publish:
+  verify:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          go-version-file: go.mod
+          cache: false
+      - name: Install FFmpeg for playback integration tests
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: go test -race ./...
+      - run: go vet ./...
+      - run: go build ./cmd/emby-transcoder
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Derive image metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: |
-            ${{ env.GHCR_IMAGE_NAME }}
-            ${{ env.DOCKERHUB_IMAGE_NAME }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=test,enable=${{ github.ref != 'refs/heads/main' }}
-            type=sha,format=short
-
-      - name: Build and push linux/amd64 image
+  docker:
+    needs: verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - name: Build an importable NAS image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          push: false
+          tags: emby-transcoder:client-quality
+          outputs: type=docker,dest=/tmp/emby-transcoder.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emby-transcoder-linux-amd64
+          path: /tmp/emby-transcoder.tar
+          retention-days: 7

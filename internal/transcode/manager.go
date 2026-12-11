@@ -48,6 +48,7 @@ type Options struct {
 }
 
 type Request struct {
+	Quality       OutputQuality
 	InputURL      string
 	Headers       http.Header
 	ItemID        string
@@ -67,6 +68,7 @@ type Request struct {
 }
 
 type PlaybackEvent struct {
+	OwnerID       string
 	ItemID        string
 	MediaSourceID string
 	PlaySessionID string
@@ -75,6 +77,7 @@ type PlaybackEvent struct {
 }
 
 type Session struct {
+	Quality       OutputQuality
 	ID            string
 	ItemID        string
 	MediaSourceID string
@@ -262,6 +265,7 @@ func hlsTimeValue(segmentTicks int64) string {
 }
 
 type MediaInfo struct {
+	OwnerID       string
 	ItemID        string
 	SourceID      string
 	InputURL      string
@@ -349,7 +353,7 @@ func (info MediaInfo) Summary() string {
 }
 
 func (info MediaInfo) IsZero() bool {
-	return info.ItemID == "" &&
+	return info.OwnerID == "" && info.ItemID == "" &&
 		info.SourceID == "" &&
 		info.InputURL == "" &&
 		info.Name == "" &&
@@ -397,6 +401,26 @@ func (m *Manager) MediaInfo(id string) (MediaInfo, bool) {
 
 	info, ok := m.media[id]
 	return info, ok
+}
+
+// StopOwner only stops local sessions for the authenticated client that has
+// switched back to direct playback. Other users watching the same item remain.
+func (m *Manager) StopOwner(owner string) {
+	if owner == "" {
+		return
+	}
+	m.mu.Lock()
+	var stopped []*Session
+	for id, session := range m.sessions {
+		if session.Media.OwnerID == owner {
+			delete(m.sessions, id)
+			stopped = append(stopped, session)
+		}
+	}
+	m.mu.Unlock()
+	for _, session := range stopped {
+		_ = stopSessionWithGrace(session, m.options.RestartGraceTimeout)
+	}
 }
 
 func (m *Manager) Ensure(id string, request Request) (*Session, error) {
@@ -788,6 +812,9 @@ func (m *Manager) ReconcileBuffers() {
 }
 
 func shouldRestart(session *Session, request Request) bool {
+	if session.Quality != request.Quality {
+		return true
+	}
 	if request.SegmentRequest && session.OldestSegmentKept > session.SegmentStartIndex && request.SegmentStartIndex < session.OldestSegmentKept {
 		return true
 	}
@@ -860,6 +887,7 @@ func touchSession(session *Session, request Request, now time.Time, mediaAccess 
 	if request.UpstreamPlaySessionID != "" && session.UpstreamPlaySessionID == "" {
 		session.UpstreamPlaySessionID = request.UpstreamPlaySessionID
 	}
+	session.Quality = request.Quality
 	session.AudioStreamIndex = request.AudioStreamIndex
 	session.StartTimeTicks = request.StartTimeTicks
 	session.RequestedStartTimeTicks = request.RequestedStartTimeTicks
@@ -1036,8 +1064,16 @@ func (m *Manager) applyBufferAction(action bufferAction) {
 }
 
 func matchesPlayback(session *Session, event PlaybackEvent) bool {
-	if event.PlaySessionID != "" && session.PlaySessionID != "" && event.PlaySessionID == session.PlaySessionID {
-		return true
+	if event.OwnerID != "" && session.Media.OwnerID != "" && event.OwnerID != session.Media.OwnerID {
+		return false
+	}
+	if event.PlaySessionID != "" && session.PlaySessionID != "" {
+		if event.PlaySessionID == session.PlaySessionID {
+			return true
+		}
+		if session.Media.OwnerID != "" {
+			return false
+		}
 	}
 	if event.ItemID == "" {
 		return false
@@ -1591,10 +1627,18 @@ func buildFFmpegArgs(session *Session, request Request, options ...FFmpegOptions
 		"-map", "0:v:0",
 		"-map", audioMapArg(session, request),
 	)
-	args = appendVideoTranscodeArgs(args, ffmpegOptions)
+	quality := request.Quality
+	if quality.MaxWidth > 0 || quality.MaxHeight > 0 {
+		quality.MaxWidth, quality.MaxHeight = quality.dimensions(session.Media)
+	}
+	args = appendVideoTranscodeArgs(args, ffmpegOptions, quality)
+	audioBitrate := "160k"
+	if quality.AudioBitrate > 0 {
+		audioBitrate = strconv.FormatInt(quality.AudioBitrate, 10)
+	}
 	args = append(args,
 		"-c:a", "aac",
-		"-b:a", "160k",
+		"-b:a", audioBitrate,
 		"-ac", "2",
 		"-muxdelay", "0",
 		"-muxpreload", "0",
@@ -1615,43 +1659,57 @@ func buildFFmpegArgs(session *Session, request Request, options ...FFmpegOptions
 	return args
 }
 
-func appendVideoTranscodeArgs(args []string, options FFmpegOptions) []string {
+func appendVideoTranscodeArgs(args []string, options FFmpegOptions, qualities ...OutputQuality) []string {
+	quality := OutputQuality{}
+	if len(qualities) > 0 {
+		quality = qualities[0]
+	}
+	width, height := quality.dimensions(MediaInfo{})
+	rate := []string{"-qp", "23"}
+	if quality.VideoBitrate > 0 {
+		bitrate := strconv.FormatInt(quality.VideoBitrate, 10)
+		rate = []string{"-b:v", bitrate, "-maxrate", bitrate, "-bufsize", strconv.FormatInt(quality.VideoBitrate*2, 10)}
+	}
+	fullFilter := vaapiFormatFilter()
+	if quality.MaxWidth > 0 || quality.MaxHeight > 0 {
+		fullFilter = vaapiScaleFilter(width, height)
+	}
 	switch hardwarePipeline(options) {
 	case "vaapi-full":
-		return append(args,
-			"-vf", vaapiFormatFilter(),
+		return append(append(args,
+			"-vf", fullFilter,
 			"-c:v", "h264_vaapi",
 			"-low_power", "1",
 			"-g", strconv.Itoa(lowLatencyGOP),
 			"-keyint_min", strconv.Itoa(lowLatencyGOP),
 			"-bf", "0",
-			"-qp", "23",
-		)
+		), rate...)
 	case "vaapi-hybrid":
-		return append(args,
-			"-vf", vaapiHybridFilter(options),
+		return append(append(args,
+			"-vf", vaapiHybridFilterWithSize(options, width, height),
 			"-c:v", "h264_vaapi",
 			"-low_power", "1",
 			"-level", "4.1",
 			"-g", strconv.Itoa(lowLatencyGOP),
 			"-keyint_min", strconv.Itoa(lowLatencyGOP),
 			"-bf", "0",
-			"-qp", "23",
-		)
+		), rate...)
 	case "vaapi-encode":
-		return append(args,
-			"-vf", softwareScaleFilter(maxTranscodeWidth, maxTranscodeHeight)+",format=nv12,hwupload",
+		return append(append(args,
+			"-vf", softwareScaleFilter(width, height)+",format=nv12,hwupload",
 			"-c:v", "h264_vaapi",
 			"-low_power", "1",
 			"-level", "4.1",
 			"-g", strconv.Itoa(lowLatencyGOP),
 			"-keyint_min", strconv.Itoa(lowLatencyGOP),
 			"-bf", "0",
-			"-qp", "23",
-		)
+		), rate...)
 	}
-	return append(args,
-		"-vf", softwareScaleFilter(maxTranscodeWidth, maxTranscodeHeight),
+	if quality.VideoBitrate == 0 {
+		rate = nil
+	}
+	return append(append(args,
+		"-vf", softwareScaleFilter(width, height),
 		"-c:v", "libx264",
 		"-preset", "veryfast",
 		"-tune", "zerolatency",
@@ -1662,7 +1720,7 @@ func appendVideoTranscodeArgs(args []string, options FFmpegOptions) []string {
 		"-sc_threshold", "0",
 		"-bf", "0",
 		"-pix_fmt", "yuv420p",
-	)
+	), rate...)
 }
 
 func vaapiScaleFilter(width, height int) string {
@@ -1678,11 +1736,15 @@ func softwareScaleFilter(width, height int) string {
 }
 
 func vaapiHybridFilter(options FFmpegOptions) string {
+	return vaapiHybridFilterWithSize(options, maxTranscodeWidth, maxTranscodeHeight)
+}
+
+func vaapiHybridFilterWithSize(options FFmpegOptions, width, height int) string {
 	downloadFormat := "nv12"
 	if options.InputBitDepth > 8 {
 		downloadFormat = "p010le"
 	}
-	return "hwdownload,format=" + downloadFormat + "," + softwareScaleFilter(maxTranscodeWidth, maxTranscodeHeight) + ",format=nv12,hwupload"
+	return "hwdownload,format=" + downloadFormat + "," + softwareScaleFilter(width, height) + ",format=nv12,hwupload"
 }
 
 func audioMapArg(session *Session, request Request) string {
