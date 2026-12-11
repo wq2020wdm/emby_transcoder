@@ -48,12 +48,19 @@ docker compose -f docker/docker-compose.fnos.yml up -d --build
 - `transcode.max_sessions`：本地转码会话上限。
 - `transcode.temp_dir`：本地 HLS 分片目录。
 - `transcode.segment_seconds`：HLS 分片时长。
+- `transcode.startup_wait_seconds`：等待首片、播放列表或请求分片就绪的上限，默认 90 秒，接受 1–300 的整数；旧配置省略此项时自动使用默认值。修改后重启服务。
 - `transcode.buffer_pause_seconds` / `buffer_resume_seconds`：转码领先播放位置的暂停和恢复阈值。
 - `transcode.segment_retention_seconds`：播放位置之前保留分片的时长。
 - 客户端 `mode: "auto"`：按请求选择直放或 NAS 转码；`mode: "force"` 或省略模式时强制使用 NAS 转码。
 - 客户端 `expose_local_transcoding: true`：向该客户端声明 NAS 提供转码及画质选择能力。
 
 上游必须允许你的账号读取原始媒体；NAS 到上游仍需要原始流的带宽。真实安卓客户端菜单行为、N5105 核显、字幕与 HDR 需要实机验证，参见部署文档中的验证步骤和限制。
+
+### 首片等待与超时
+
+较慢的上游或较大的 MP4 `moov` 元数据可能让 FFmpeg 在 20 秒之后才产出首片。延长等待上限只避免代理过早返回 504，不会加快上游下载、探测或编码；文件就绪后立即响应，客户端断开会及时结束等待。等待中的请求视为会话活动，不会因默认空闲清理而提前终止。
+
+客户端、外层反向代理或网关可能有更短的超时；它们也必须允许足够长的首片等待，调整本配置不能覆盖这些限制。参见[部署验证说明](docs/client-quality.md#首片等待与超时)。
 
 ### 客户端媒体统计
 

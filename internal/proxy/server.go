@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"emby-transcoder/internal/config"
 	"emby-transcoder/internal/emby"
@@ -68,7 +69,8 @@ func NewWithTransport(cfg config.Config, transport http.RoundTripper) (*Server, 
 	}
 	logging.SetDebug(cfg.Server.Debug)
 	handler := transcode.Handler{
-		Manager: manager,
+		Manager:     manager,
+		StartupWait: time.Duration(cfg.Transcode.StartupWaitSeconds) * time.Second,
 		InputURLForID: func(id string, r *http.Request) string {
 			if info, ok := manager.MediaInfo(id); ok && info.InputURL != "" {
 				return info.InputURL

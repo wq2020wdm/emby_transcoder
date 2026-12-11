@@ -43,6 +43,12 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestStarted := time.Now()
+	waitForSessionFile := func(session *Session, path string, wait time.Duration) bool {
+		return waitForFile(r.Context(), path, wait, func() bool {
+			// A pending media request is activity, even before FFmpeg emits output.
+			return h.Manager.touchCurrentSession(session)
+		})
+	}
 
 	var session *Session
 	var ok bool
@@ -59,7 +65,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if session != nil && ready == 0 {
 				firstSegment := filepath.Join(session.Dir, fmt.Sprintf("segment_%05d.ts", start))
 				wait := h.startupWait()
-				if !waitForFile(r.Context(), firstSegment, wait) {
+				if !waitForSessionFile(session, firstSegment, wait) {
 					h.logWaitFailure(r.Context(), "first_segment", id, filepath.Base(firstSegment), wait, requestStarted)
 					http.Error(w, "first segment is not ready", http.StatusGatewayTimeout)
 					return
@@ -133,7 +139,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	filePath := filepath.Join(session.Dir, name)
 	if name == "master.m3u8" {
 		wait := h.startupWait()
-		if !waitForFile(r.Context(), filePath, wait) {
+		if !waitForSessionFile(session, filePath, wait) {
 			h.logWaitFailure(r.Context(), "playlist", id, name, wait, requestStarted)
 			http.Error(w, "playlist is not ready", http.StatusGatewayTimeout)
 			return
@@ -142,7 +148,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	} else if strings.HasSuffix(name, ".ts") {
 		wait := h.startupWait()
-		if !waitForFile(r.Context(), filePath, wait) {
+		if !waitForSessionFile(session, filePath, wait) {
 			h.logWaitFailure(r.Context(), "segment", id, name, wait, requestStarted)
 			http.Error(w, "segment is not ready", http.StatusGatewayTimeout)
 			return
@@ -226,7 +232,7 @@ func (h Handler) startupWait() time.Duration {
 	if h.StartupWait > 0 {
 		return h.StartupWait
 	}
-	return 20 * time.Second
+	return 90 * time.Second
 }
 
 func (h Handler) ensureFromRequest(id string, r *http.Request) (*Session, error) {
@@ -394,13 +400,16 @@ func int64Query(raw string) int64 {
 	return value
 }
 
-func waitForFile(ctx context.Context, path string, timeout time.Duration) bool {
+func waitForFile(ctx context.Context, path string, timeout time.Duration, onPoll func() bool) bool {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
+		if ctx.Err() != nil || (onPoll != nil && !onPoll()) {
+			return false
+		}
 		if info, err := filepath.Abs(path); err == nil && info != "" {
 			if fileExists(path) {
 				return true

@@ -538,6 +538,20 @@ func (m *Manager) Get(id string) (*Session, bool) {
 	return session, ok
 }
 
+// touchCurrentSession keeps only the requested generation alive while it waits.
+// A removed or replaced session must not refresh its replacement's activity.
+func (m *Manager) touchCurrentSession(session *Session) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if session == nil || m.sessions[session.ID] != session {
+		return false
+	}
+	now := time.Now()
+	session.LastAccess = now
+	session.LastMediaAccess = now
+	return true
+}
+
 func (m *Manager) PlaylistWindow(id string) (start, ready int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -40,11 +40,18 @@ See [config.example.json](config.example.json).
 - `transcode.max_sessions`: the local encoding session limit.
 - `transcode.temp_dir`: generated HLS storage.
 - `transcode.segment_seconds`: HLS segment duration.
+- `transcode.startup_wait_seconds`: maximum wait for the first segment, playlist, or requested segment. Defaults to 90 seconds; accepts integers from 1 to 300. Older configurations that omit it inherit the default. Restart the service after changing it.
 - `buffer_pause_seconds`, `buffer_resume_seconds`, and `segment_retention_seconds`: output buffering and cleanup.
 - Client `mode: "auto"`: follow playback quality requests. `"force"` or an omitted mode retains forced encoding.
 - Client `expose_local_transcoding: true`: advertise the NAS's transcoding and quality selection capability to that client.
 
 The upstream must permit access to the original media. Its original bitrate still determines the bandwidth required from the server to the NAS. Actual Android client menus, N5105 hardware encoding, subtitles and HDR need device testing.
+
+### Startup waits and timeouts
+
+A slow upstream or large MP4 `moov` metadata can delay FFmpeg's first segment beyond 20 seconds. The longer wait prevents an early proxy 504; it does not accelerate upstream downloads, probing, or encoding. Requests return as soon as the file is ready, and client cancellation interrupts the wait. Pending media requests count as session activity so idle cleanup does not end them prematurely.
+
+Clients, outer reverse proxies, and gateways may enforce shorter timeouts. Configure those layers to allow enough time as well; this setting cannot override their limits.
 
 ## Dashboard
 

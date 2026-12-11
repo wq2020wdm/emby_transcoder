@@ -13,7 +13,7 @@ func TestWaitForFileIgnoresEmptyPlaceholder(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if waitForFile(context.Background(), path, 250*time.Millisecond) {
+	if waitForFile(context.Background(), path, 250*time.Millisecond, nil) {
 		t.Fatal("empty placeholder should not be treated as ready")
 	}
 }
@@ -26,7 +26,7 @@ func TestWaitForFileAcceptsNonEmptyFile(t *testing.T) {
 			t.Errorf("write segment: %v", err)
 		}
 	}()
-	if !waitForFile(context.Background(), path, time.Second) {
+	if !waitForFile(context.Background(), path, time.Second, nil) {
 		t.Fatal("expected non-empty segment to become ready")
 	}
 }

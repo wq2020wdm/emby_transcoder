@@ -57,6 +57,7 @@ type Transcode struct {
 	SegmentSeconds          int           `json:"segment_seconds"`
 	SegmentRetentionSeconds int           `json:"segment_retention_seconds"`
 	IdleTimeoutSeconds      int           `json:"idle_timeout_seconds"`
+	StartupWaitSeconds      int           `json:"startup_wait_seconds"`
 	BufferPause             time.Duration `json:"-"`
 	BufferResume            time.Duration `json:"-"`
 	SegmentDuration         time.Duration `json:"-"`
@@ -84,6 +85,7 @@ func (t Transcode) MarshalJSON() ([]byte, error) {
 		SegmentSeconds          int    `json:"segment_seconds"`
 		SegmentRetentionSeconds int    `json:"segment_retention_seconds"`
 		IdleTimeoutSeconds      int    `json:"idle_timeout_seconds"`
+		StartupWaitSeconds      int    `json:"startup_wait_seconds"`
 	}{
 		Enabled:                 t.Enabled,
 		FFmpegPath:              t.FFmpegPath,
@@ -96,6 +98,7 @@ func (t Transcode) MarshalJSON() ([]byte, error) {
 		SegmentSeconds:          t.SegmentSeconds,
 		SegmentRetentionSeconds: t.SegmentRetentionSeconds,
 		IdleTimeoutSeconds:      t.IdleTimeoutSeconds,
+		StartupWaitSeconds:      t.StartupWaitSeconds,
 	})
 }
 
@@ -169,6 +172,7 @@ func Default() Config {
 			SegmentSeconds:          2,
 			SegmentRetentionSeconds: 300,
 			IdleTimeoutSeconds:      60,
+			StartupWaitSeconds:      90,
 		},
 		Clients: []ClientProfile{
 			{Name: "emby_android_tv", Match: []string{"Emby for Android TV", "Android TV"}, Transcode: true},
@@ -254,6 +258,9 @@ func Save(path string, cfg Config) error {
 }
 
 func validateAndNormalize(cfg *Config) error {
+	if cfg.Transcode.StartupWaitSeconds < 1 || cfg.Transcode.StartupWaitSeconds > 300 {
+		return errors.New("transcode.startup_wait_seconds must be between 1 and 300")
+	}
 	for i := range cfg.Clients {
 		profile := &cfg.Clients[i]
 		profile.Mode = strings.ToLower(strings.TrimSpace(profile.Mode))
