@@ -86,9 +86,13 @@ func NewWithTransport(cfg config.Config, transport http.RoundTripper) (*Server, 
 		req.Host = upstream.Host
 	}
 	proxy.Transport = transport
+	addressResponse := serverAddressResponse(cfg)
 	capabilityResponse := localCapabilityResponse(cfg)
 	statsResponse := localSessionStatsResponse(manager)
 	proxy.ModifyResponse = func(resp *http.Response) error {
+		if err := addressResponse(resp); err != nil {
+			return err
+		}
 		if err := capabilityResponse(resp); err != nil {
 			return err
 		}
@@ -97,7 +101,7 @@ func NewWithTransport(cfg config.Config, transport http.RoundTripper) (*Server, 
 	oldDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		oldDirector(req)
-		if localCapabilityRequest(cfg, req) || isSessionsRequest(req) {
+		if localCapabilityRequest(cfg, req) || isSessionsRequest(req) || (cfg.Server.PublicURL != "" && isServerInfoRequest(req)) {
 			req.Header.Set("Accept-Encoding", "identity")
 		}
 	}

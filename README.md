@@ -62,6 +62,12 @@ docker compose -f docker/docker-compose.fnos.yml up -d --build
 
 客户端、外层反向代理或网关可能有更短的超时；它们也必须允许足够长的首片等待，调整本配置不能覆盖这些限制。参见[部署验证说明](docs/client-quality.md#首片等待与超时)。
 
+### 客户端重开后绕回上游地址
+
+设置 `server.public_url` 为客户端实际使用的 relay 地址。代理会在 `/System/Info` 与 `/System/Info/Public`（含 `/emby`、`/mediabrowser` 前缀）的成功 JSON 响应中，将 `LocalAddress`、`WanAddress`、`LocalAddresses`、`RemoteAddresses` 统一公布为该入口；匿名与登录后的请求都适用，服务器 ID、账号及令牌保持不变。未设置此项时保留上游响应，不会使用任意请求 Host 覆盖发现地址。
+
+旧版已经缓存了上游地址的客户端，更新后先删除本地服务器记录，再手动添加 relay 地址并登录；这不等于删除上游账号。不要把同一上游服务器的原站地址和 relay 地址当成两个独立服务器反复添加：它们仍使用同一个服务器 ID。Android 客户端关闭重开后的实际行为仍需设备验证。
+
 ### 客户端媒体统计
 
 本地转码播放时，代理会在当前客户端的 `/Sessions` 响应里补充 H.264/AAC、HLS、编码目标码率和已知的 VAAPI 加速信息。原片的编码、音轨与码率仍保留，客户端可同时显示「原始媒体 → 转码输出」。这里只修改与请求令牌、设备及正在播放的媒体匹配的本地会话，不改上游媒体库或其他设备的会话。
