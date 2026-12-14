@@ -23,32 +23,35 @@ type RewriteReport struct {
 }
 
 type SourceReport struct {
-	Index                    int
-	ID                       string
-	SessionID                string
-	Name                     string
-	Path                     string
-	Container                string
-	VideoCodec               string
-	VideoProfile             string
-	VideoPixelFormat         string
-	VideoBitDepth            int
-	Width                    int
-	Height                   int
-	AudioCodec               string
-	AudioChannels            int
-	AudioTitle               string
-	AudioStreams             []AudioStreamReport
-	DefaultAudioStreamIndex  int
-	HasDefaultAudioStream    bool
-	Bitrate                  int64
-	RunTimeTicks             int64
-	BeforeSupportsDirectPlay bool
-	BeforeSupportsTranscode  bool
-	BeforeDirectStreamURL    string
-	BeforeTranscodingURL     string
-	AfterTranscodingURL      string
-	LocalRequired            bool
+	Index                      int
+	ID                         string
+	SessionID                  string
+	Name                       string
+	Path                       string
+	Container                  string
+	VideoCodec                 string
+	VideoProfile               string
+	VideoPixelFormat           string
+	VideoBitDepth              int
+	Width                      int
+	Height                     int
+	AudioCodec                 string
+	AudioChannels              int
+	AudioTitle                 string
+	AudioStreams               []AudioStreamReport
+	DefaultAudioStreamIndex    int
+	HasDefaultAudioStream      bool
+	SubtitleStreams            []SubtitleStreamReport
+	DefaultSubtitleStreamIndex int
+	HasDefaultSubtitleStream   bool
+	Bitrate                    int64
+	RunTimeTicks               int64
+	BeforeSupportsDirectPlay   bool
+	BeforeSupportsTranscode    bool
+	BeforeDirectStreamURL      string
+	BeforeTranscodingURL       string
+	AfterTranscodingURL        string
+	LocalRequired              bool
 }
 
 type AudioStreamReport struct {
@@ -132,35 +135,39 @@ func RewritePlaybackInfoForClient(body []byte, itemID, publicURL, mode, clientKe
 		sourceReport.BeforeTranscodingURL = beforeTranscodingURL
 		sourceReport.AfterTranscodingURL = transcodeURL
 		report.Sources = append(report.Sources, SourceReport{
-			Index:                    sourceReport.Index,
-			ID:                       sourceReport.ID,
-			SessionID:                sourceReport.SessionID,
-			Name:                     sourceReport.Name,
-			Path:                     sourceReport.Path,
-			Container:                sourceReport.Container,
-			VideoCodec:               sourceReport.VideoCodec,
-			VideoProfile:             sourceReport.VideoProfile,
-			VideoPixelFormat:         sourceReport.VideoPixelFormat,
-			VideoBitDepth:            sourceReport.VideoBitDepth,
-			Width:                    sourceReport.Width,
-			Height:                   sourceReport.Height,
-			AudioCodec:               sourceReport.AudioCodec,
-			AudioChannels:            sourceReport.AudioChannels,
-			AudioTitle:               sourceReport.AudioTitle,
-			AudioStreams:             sourceReport.AudioStreams,
-			DefaultAudioStreamIndex:  sourceReport.DefaultAudioStreamIndex,
-			HasDefaultAudioStream:    sourceReport.HasDefaultAudioStream,
-			Bitrate:                  sourceReport.Bitrate,
-			RunTimeTicks:             sourceReport.RunTimeTicks,
-			BeforeSupportsDirectPlay: sourceReport.BeforeSupportsDirectPlay,
-			BeforeSupportsTranscode:  sourceReport.BeforeSupportsTranscode,
-			BeforeDirectStreamURL:    sourceReport.BeforeDirectStreamURL,
-			BeforeTranscodingURL:     sourceReport.BeforeTranscodingURL,
-			AfterTranscodingURL:      sourceReport.AfterTranscodingURL,
-			LocalRequired:            localRequired,
+			Index:                      sourceReport.Index,
+			ID:                         sourceReport.ID,
+			SessionID:                  sourceReport.SessionID,
+			Name:                       sourceReport.Name,
+			Path:                       sourceReport.Path,
+			Container:                  sourceReport.Container,
+			VideoCodec:                 sourceReport.VideoCodec,
+			VideoProfile:               sourceReport.VideoProfile,
+			VideoPixelFormat:           sourceReport.VideoPixelFormat,
+			VideoBitDepth:              sourceReport.VideoBitDepth,
+			Width:                      sourceReport.Width,
+			Height:                     sourceReport.Height,
+			AudioCodec:                 sourceReport.AudioCodec,
+			AudioChannels:              sourceReport.AudioChannels,
+			AudioTitle:                 sourceReport.AudioTitle,
+			AudioStreams:               sourceReport.AudioStreams,
+			DefaultAudioStreamIndex:    sourceReport.DefaultAudioStreamIndex,
+			HasDefaultAudioStream:      sourceReport.HasDefaultAudioStream,
+			SubtitleStreams:            sourceReport.SubtitleStreams,
+			DefaultSubtitleStreamIndex: sourceReport.DefaultSubtitleStreamIndex,
+			HasDefaultSubtitleStream:   sourceReport.HasDefaultSubtitleStream,
+			Bitrate:                    sourceReport.Bitrate,
+			RunTimeTicks:               sourceReport.RunTimeTicks,
+			BeforeSupportsDirectPlay:   sourceReport.BeforeSupportsDirectPlay,
+			BeforeSupportsTranscode:    sourceReport.BeforeSupportsTranscode,
+			BeforeDirectStreamURL:      sourceReport.BeforeDirectStreamURL,
+			BeforeTranscodingURL:       sourceReport.BeforeTranscodingURL,
+			AfterTranscodingURL:        sourceReport.AfterTranscodingURL,
+			LocalRequired:              localRequired,
 		})
 
 		if localRequired {
+			rewriteLocalMOVTextSubtitles(source, transcodeURL)
 			source["SupportsDirectPlay"] = false
 			source["SupportsDirectStream"] = false
 			source["DirectStreamUrl"] = transcodeURL
@@ -209,6 +216,9 @@ func transcodeQueryForSource(rawQuery string, sourceID string, source SourceRepo
 			query.Set("AudioStreamIndex", strconv.Itoa(audioIndex))
 		}
 	}
+	if !query.Has("SubtitleStreamIndex") && source.HasDefaultSubtitleStream {
+		query.Set("SubtitleStreamIndex", strconv.Itoa(source.DefaultSubtitleStreamIndex))
+	}
 	return query.Encode()
 }
 
@@ -220,6 +230,7 @@ func sourceReportFromMap(source map[string]any) SourceReport {
 		Bitrate:      int64Value(source, "Bitrate"),
 		RunTimeTicks: int64Value(source, "RunTimeTicks"),
 	}
+	report.SubtitleStreams, report.DefaultSubtitleStreamIndex, report.HasDefaultSubtitleStream = subtitleReports(source)
 	if defaultIndex, ok := optionalIntValue(source, "DefaultAudioStreamIndex"); ok {
 		report.DefaultAudioStreamIndex = defaultIndex
 		report.HasDefaultAudioStream = true

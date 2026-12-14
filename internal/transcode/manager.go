@@ -21,6 +21,7 @@ import (
 )
 
 var ErrTooManySessions = errors.New("too many transcode sessions")
+var ErrSubtitleGenerationGone = errors.New("subtitle generation is gone")
 
 const defaultRestartGraceTimeout = 500 * time.Millisecond
 const maxTranscodeWidth = 1920
@@ -47,17 +48,24 @@ type Options struct {
 }
 
 type Request struct {
-	Quality       OutputQuality
-	InputURL      string
-	Headers       http.Header
-	ItemID        string
-	MediaSourceID string
+	// Only the bound video handler may create an encoder continuation. The
+	// expected pointer/epoch are checked under mu before any replacement.
+	subtitleContinuation *Session
+	subtitleEpoch        uint64
+	subtitleNewMaster    bool
+	Quality              OutputQuality
+	InputURL             string
+	Headers              http.Header
+	ItemID               string
+	MediaSourceID        string
 	// PlaySessionID identifies the client playback lifecycle.
 	PlaySessionID string
 	// UpstreamPlaySessionID belongs to the media URL returned by Emby.
 	UpstreamPlaySessionID   string
 	AudioStreamIndex        int
 	HasAudioStreamIndex     bool
+	SubtitleStreamIndex     int
+	HasSubtitleStreamIndex  bool
 	StartTimeTicks          int64
 	RequestedStartTimeTicks int64
 	SegmentStartIndex       int
@@ -84,7 +92,10 @@ type Session struct {
 	PlaySessionID           string
 	UpstreamPlaySessionID   string
 	GenerationID            uint64
+	SubtitleGenerationID    uint64
 	AudioStreamIndex        int
+	SubtitleStreamIndex     int
+	HasSubtitleStreamIndex  bool
 	StartTimeTicks          int64
 	RequestedStartTimeTicks int64
 	SegmentStartIndex       int
@@ -107,9 +118,10 @@ type Session struct {
 	cancel  context.CancelFunc
 	process Process
 
-	uploadSampleBytes int64
-	uploadSampleTime  time.Time
-	uploadBPS         float64
+	uploadSampleBytes    int64
+	uploadSampleTime     time.Time
+	uploadBPS            float64
+	pendingSubtitleWaits int
 }
 
 type SessionStatus struct {
@@ -256,26 +268,35 @@ func hlsTimeValue(segmentTicks int64) string {
 type MediaInfo struct {
 	// StatsOwnerID associates output statistics with the PlaybackInfo token and
 	// device without changing OwnerID's legacy local playback authorization.
-	StatsOwnerID  string
-	OwnerID       string
-	ItemID        string
-	SourceID      string
-	InputURL      string
-	Name          string
-	Path          string
-	Container     string
-	VideoCodec    string
-	VideoProfile  string
-	VideoPixFmt   string
-	VideoBitDepth int
-	Width         int
-	Height        int
-	AudioCodec    string
-	AudioChannels int
-	AudioTitle    string
-	AudioStreams  []AudioStreamInfo
-	Bitrate       int64
-	RunTimeTicks  int64
+	StatsOwnerID               string
+	OwnerID                    string
+	ItemID                     string
+	SourceID                   string
+	InputURL                   string
+	Name                       string
+	Path                       string
+	Container                  string
+	VideoCodec                 string
+	VideoProfile               string
+	VideoPixFmt                string
+	VideoBitDepth              int
+	Width                      int
+	Height                     int
+	AudioCodec                 string
+	AudioChannels              int
+	AudioTitle                 string
+	AudioStreams               []AudioStreamInfo
+	SubtitleStreams            []SubtitleStreamInfo
+	DefaultSubtitleStreamIndex int
+	HasDefaultSubtitleStream   bool
+	Bitrate                    int64
+	RunTimeTicks               int64
+}
+
+type SubtitleStreamInfo struct {
+	Index, Ordinal         int
+	Codec, Language, Title string
+	IsExternal             bool
 }
 
 type AudioStreamInfo struct {
@@ -361,6 +382,7 @@ func (info MediaInfo) IsZero() bool {
 		info.AudioChannels == 0 &&
 		info.AudioTitle == "" &&
 		len(info.AudioStreams) == 0 &&
+		len(info.SubtitleStreams) == 0 && !info.HasDefaultSubtitleStream &&
 		info.Bitrate == 0 &&
 		info.RunTimeTicks == 0
 }
@@ -416,6 +438,15 @@ func (m *Manager) StopOwner(owner string) {
 }
 
 func (m *Manager) Ensure(id string, request Request) (*Session, error) {
+	m.mu.Lock()
+	if request.Media.IsZero() {
+		request.Media = m.media[id]
+	}
+	m.mu.Unlock()
+	if !request.HasSubtitleStreamIndex && request.Media.HasDefaultSubtitleStream {
+		request.SubtitleStreamIndex = request.Media.DefaultSubtitleStreamIndex
+		request.HasSubtitleStreamIndex = true
+	}
 	request = m.normalizedRequest(request)
 	for {
 		var stale *Session
@@ -423,7 +454,20 @@ func (m *Manager) Ensure(id string, request Request) (*Session, error) {
 
 		m.mu.Lock()
 		now := time.Now()
-		if existing, ok := m.sessions[id]; ok {
+		var continuationEpoch uint64
+		var continuationOld *Session
+		if expected := request.subtitleContinuation; expected != nil {
+			if m.sessions[id] != expected || subtitleEpoch(expected) != request.subtitleEpoch || !sameSubtitleRendition(expected, request) {
+				m.mu.Unlock()
+				return nil, ErrSubtitleGenerationGone
+			}
+			continuationEpoch = request.subtitleEpoch
+			continuationOld = expected
+			if shouldFallbackToVAAPIEncode(expected, m.options.Runner) {
+				m.vaapiEncodeFallback[id] = true
+			}
+
+		} else if existing, ok := m.sessions[id]; ok {
 			if sessionProcessDone(existing) {
 				delete(m.sessions, id)
 				if shouldFallbackToVAAPIEncode(existing, m.options.Runner) {
@@ -453,7 +497,10 @@ func (m *Manager) Ensure(id string, request Request) (*Session, error) {
 			}
 			continue
 		}
-		done := m.removeDoneSessionsLocked(id)
+		var done []*Session
+		if request.subtitleContinuation == nil {
+			done = m.removeDoneSessionsLocked(id)
+		}
 		if len(done) > 0 {
 			m.mu.Unlock()
 			for _, session := range done {
@@ -461,7 +508,7 @@ func (m *Manager) Ensure(id string, request Request) (*Session, error) {
 			}
 			continue
 		}
-		if len(m.sessions) >= m.options.MaxSessions {
+		if continuationOld == nil && len(m.sessions) >= m.options.MaxSessions {
 			logging.Errorf("transcode limit id=%s active=%d max=%d", id, len(m.sessions), m.options.MaxSessions)
 			m.mu.Unlock()
 			return nil, ErrTooManySessions
@@ -479,14 +526,18 @@ func (m *Manager) Ensure(id string, request Request) (*Session, error) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		session := &Session{
-			ID:               id,
-			GenerationID:     generation,
-			Dir:              dir,
-			InputURL:         request.InputURL,
-			LastAccess:       now,
-			LastMediaAccess:  now,
-			uploadSampleTime: now,
-			cancel:           cancel,
+			ID:                   id,
+			GenerationID:         generation,
+			SubtitleGenerationID: generation,
+			Dir:                  dir,
+			InputURL:             request.InputURL,
+			LastAccess:           now,
+			LastMediaAccess:      now,
+			uploadSampleTime:     now,
+			cancel:               cancel,
+		}
+		if continuationEpoch != 0 {
+			session.SubtitleGenerationID = continuationEpoch
 		}
 		if runner, ok := m.options.Runner.(FFmpegRunner); ok {
 			session.HardwarePipeline = effectiveFFmpegOptions(session, runner.Options).HardwarePipeline
@@ -507,11 +558,31 @@ func (m *Manager) Ensure(id string, request Request) (*Session, error) {
 			session.MediaSourceID = session.Media.SourceID
 		}
 		traceSwitch("manager_create id=%s generation=%d item=%s media_source=%s client_play_session=%s upstream_play_session=%s start_ticks=%d segment_start=%d dir=%s input=%s media=%s", id, session.GenerationID, session.ItemID, session.MediaSourceID, session.PlaySessionID, session.UpstreamPlaySessionID, session.StartTimeTicks, session.SegmentStartIndex, dir, redactURLString(request.InputURL), session.Media.Summary())
+		if continuationOld != nil {
+			// Publish the fully initialized successor as an identity reservation.
+			// Stop the old encoder without holding mu; a concurrent new master
+			// may supersede this reservation and must win before Runner.Start.
+			m.sessions[id] = session
+			m.mu.Unlock()
+			_ = stopSessionWithGrace(continuationOld, m.options.RestartGraceTimeout)
+			m.mu.Lock()
+			if m.sessions[id] != session || !sameSubtitleRendition(session, request) {
+				if m.sessions[id] == session {
+					delete(m.sessions, id)
+				}
+				m.mu.Unlock()
+				_ = stopSession(session)
+				return nil, ErrSubtitleGenerationGone
+			}
+		}
 
 		if m.options.Runner != nil {
 			process, err := m.options.Runner.Start(ctx, session, request)
 			if err != nil {
 				cancel()
+				if continuationOld != nil && m.sessions[id] == session {
+					delete(m.sessions, id)
+				}
 				traceSwitch("manager_runner_error id=%s err=%v", id, err)
 				m.mu.Unlock()
 				return nil, err
@@ -778,7 +849,8 @@ func (m *Manager) ReapIdle() {
 	now := time.Now()
 	var expired []string
 	for id, session := range m.sessions {
-		if sessionProcessDone(session) || now.Sub(sessionIdleReference(session)) > m.options.IdleTimeout {
+		_, subtitle := selectedMOVText(session.Media, session.SubtitleStreamIndex, session.HasSubtitleStreamIndex)
+		if (sessionProcessDone(session) && !subtitle) || now.Sub(sessionIdleReference(session)) > m.options.IdleTimeout {
 			expired = append(expired, id)
 		}
 	}
@@ -793,6 +865,11 @@ func (m *Manager) removeDoneSessionsLocked(exceptID string) []*Session {
 	var done []*Session
 	for id, session := range m.sessions {
 		if id == exceptID || !sessionProcessDone(session) {
+			continue
+		}
+		if _, subtitle := selectedMOVText(session.Media, session.SubtitleStreamIndex, session.HasSubtitleStreamIndex); subtitle {
+			// A completed encoder still owns media being served to its player.
+			// Idle expiration, not a different item's start, releases these files.
 			continue
 		}
 		delete(m.sessions, id)
@@ -818,6 +895,11 @@ func (m *Manager) ReconcileBuffers() {
 }
 
 func shouldRestart(session *Session, request Request) bool {
+	if request.subtitleNewMaster {
+		if _, subtitle := selectedMOVText(session.Media, session.SubtitleStreamIndex, session.HasSubtitleStreamIndex); subtitle {
+			return true
+		}
+	}
 	if session.Quality != request.Quality {
 		return true
 	}
@@ -825,6 +907,9 @@ func shouldRestart(session *Session, request Request) bool {
 		return true
 	}
 	if request.PlaySessionID != "" && session.PlaySessionID != "" && request.PlaySessionID != session.PlaySessionID {
+		return true
+	}
+	if request.SubtitleStreamIndex != session.SubtitleStreamIndex || request.HasSubtitleStreamIndex != session.HasSubtitleStreamIndex {
 		return true
 	}
 	if request.AudioStreamIndex != session.AudioStreamIndex {
@@ -895,6 +980,8 @@ func touchSession(session *Session, request Request, now time.Time, mediaAccess 
 	}
 	session.Quality = request.Quality
 	session.AudioStreamIndex = request.AudioStreamIndex
+	session.SubtitleStreamIndex = request.SubtitleStreamIndex
+	session.HasSubtitleStreamIndex = request.HasSubtitleStreamIndex
 	session.StartTimeTicks = request.StartTimeTicks
 	session.RequestedStartTimeTicks = request.RequestedStartTimeTicks
 	session.SegmentStartIndex = request.SegmentStartIndex
@@ -931,6 +1018,7 @@ type segmentCleanupTask struct {
 	sessionID     string
 	dir           string
 	beforeSegment int
+	segmentTicks  int64
 }
 
 func (m *Manager) segmentCleanupTaskLocked(session *Session) (segmentCleanupTask, bool) {
@@ -947,7 +1035,7 @@ func (m *Manager) segmentCleanupTaskLocked(session *Session) (segmentCleanupTask
 		return segmentCleanupTask{}, false
 	}
 	session.OldestSegmentKept = beforeSegment
-	return segmentCleanupTask{sessionID: session.ID, dir: session.Dir, beforeSegment: beforeSegment}, true
+	return segmentCleanupTask{sessionID: session.ID, dir: session.Dir, beforeSegment: beforeSegment, segmentTicks: sessionSegmentTicks(session)}, true
 }
 
 func cleanupOldSegments(task segmentCleanupTask) {
@@ -965,10 +1053,33 @@ func cleanupOldSegments(task segmentCleanupTask) {
 			continue
 		}
 		segmentIndex, ok := segmentIndexFromName(entry.Name())
+		if !ok {
+			segmentIndex, ok = subtitleIndexFromName(entry.Name())
+		}
 		if !ok || segmentIndex >= task.beforeSegment {
 			continue
 		}
 		path := filepath.Join(task.dir, entry.Name())
+		if _, subtitle := subtitleIndexFromName(entry.Name()); subtitle {
+			grid := task.segmentTicks
+			if grid <= 0 {
+				grid = defaultSegmentTicks
+			}
+			// Keep the source for any cue that still intersects retained video.
+			// FFmpeg does not repeat such cues into subsequent VTT files.
+			data, _ := os.ReadFile(path)
+			cues, _ := parseVTTCues(data)
+			carry := false
+			for _, cue := range cues {
+				if cue.end > int64(task.beforeSegment)*grid {
+					carry = true
+					break
+				}
+			}
+			if carry {
+				continue
+			}
+		}
 		if err := os.Remove(path); err != nil {
 			if !os.IsNotExist(err) {
 				logging.Errorf("transcode cleanup error id=%s file=%s err=%v", task.sessionID, entry.Name(), err)
@@ -1094,7 +1205,7 @@ func matchesPlayback(session *Session, event PlaybackEvent) bool {
 }
 
 func sessionIdleReference(session *Session) time.Time {
-	if session.Paused && !session.LastMediaAccess.IsZero() {
+	if session.Paused && session.pendingSubtitleWaits == 0 && !session.LastMediaAccess.IsZero() {
 		return session.LastMediaAccess
 	}
 	ref := session.LastAccess
@@ -1149,6 +1260,10 @@ func sessionProcessDone(session *Session) bool {
 
 func shouldFallbackToVAAPIEncode(session *Session, runner Runner) bool {
 	if session == nil {
+		return false
+	}
+	failed, ok := session.process.(interface{ Failed() bool })
+	if !ok || !failed.Failed() {
 		return false
 	}
 	if strings.EqualFold(strings.TrimSpace(session.HardwarePipeline), "vaapi-encode") {
@@ -1455,6 +1570,9 @@ func (r FFmpegRunner) Start(ctx context.Context, session *Session, request Reque
 	go process.readProgress(progressOutput)
 	go func() {
 		err := cmd.Wait()
+		// Publish the exit result before Done; a successful completed encoder
+		// is not evidence that VAAPI decoding failed.
+		process.failed.Store(err != nil)
 		_ = logFile.Close()
 		if err != nil {
 			logging.Infof("transcode exit id=%s err=%v", session.ID, err)
@@ -1607,6 +1725,9 @@ func buildFFmpegArgs(session *Session, request Request, options ...FFmpegOptions
 		"-map", "0:v:0",
 		"-map", audioMapArg(session, request),
 	)
+	if subtitle, ok := selectedMOVText(session.Media, request.SubtitleStreamIndex, request.HasSubtitleStreamIndex); ok {
+		args = append(args, "-map", fmt.Sprintf("0:s:%d", subtitle.Ordinal), "-c:s", "webvtt")
+	}
 	quality := request.Quality
 	if quality.MaxWidth > 0 || quality.MaxHeight > 0 {
 		quality.MaxWidth, quality.MaxHeight = quality.dimensions(session.Media)
@@ -1626,9 +1747,23 @@ func buildFFmpegArgs(session *Session, request Request, options ...FFmpegOptions
 	if session.StartTimeTicks > 0 {
 		args = append(args, "-output_ts_offset", ticksSeconds(session.StartTimeTicks))
 	}
+	initTime := strconv.Itoa(hlsInitTimeSeconds)
+	if _, ok := selectedMOVText(session.Media, request.SubtitleStreamIndex, request.HasSubtitleStreamIndex); ok {
+		// Subtitle and video media playlists share the synthetic segment grid.
+		// In particular the legacy one-second startup segment must not be used.
+		initTime = hlsTimeValue(sessionSegmentTicks(session))
+		// Short fixed GOPs can split a seeked HLS run into one-second chunks.
+		// Let the forced time grid, not the legacy low-latency GOP, drive cuts.
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "-g" || args[i] == "-keyint_min" {
+				args[i+1] = "250"
+			}
+		}
+		args = append(args, "-force_key_frames", "expr:gte(t,n_forced*"+initTime+")")
+	}
 	args = append(args,
 		"-f", "hls",
-		"-hls_init_time", strconv.Itoa(hlsInitTimeSeconds),
+		"-hls_init_time", initTime,
 		"-hls_time", hlsTimeValue(sessionSegmentTicks(session)),
 		"-hls_list_size", "0",
 		"-hls_flags", "independent_segments+temp_file",
@@ -1781,6 +1916,7 @@ type execProcess struct {
 	stdin   io.WriteCloser
 	doneCh  chan struct{}
 	done    atomic.Bool
+	failed  atomic.Bool
 	paused  atomic.Bool
 	speed   atomic.Int64
 }
@@ -1791,6 +1927,10 @@ func (p *execProcess) Stop() error {
 
 func (p *execProcess) Done() bool {
 	return p.done.Load()
+}
+
+func (p *execProcess) Failed() bool {
+	return p.Done() && p.failed.Load()
 }
 
 func (p *execProcess) TranscodeSpeed() float64 {

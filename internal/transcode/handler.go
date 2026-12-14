@@ -25,6 +25,10 @@ type Handler struct {
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if _, err := url.ParseQuery(r.URL.RawQuery); err != nil {
+		http.Error(w, "invalid query", http.StatusBadRequest)
+		return
+	}
 	prefix := h.RoutePrefix
 	if prefix == "" {
 		prefix = "/streambridge/transcode/"
@@ -37,9 +41,22 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := parts[0]
-	name := filepath.Base(parts[1])
-	if name == "." || name == "/" {
+	name := parts[1]
+	_, isSegment := segmentIndexFromName(name)
+	_, isSubtitle := subtitleIndexFromName(name)
+	if name != filepath.Base(name) || (!isSegment && !isSubtitle && name != "master.m3u8" && name != "video.m3u8" && name != "subtitles.m3u8") {
 		http.NotFound(w, r)
+		return
+	}
+	var boundSubtitleSession *Session
+	if isSegment && r.URL.Query().Has(subtitleGenerationQuery) {
+		boundSubtitleSession = h.Manager.currentSubtitleSession(id, r, true)
+		if boundSubtitleSession == nil {
+			http.Error(w, "subtitle generation is gone", http.StatusGone)
+			return
+		}
+	}
+	if h.serveSubtitleHLS(w, r, id, name) {
 		return
 	}
 	requestStarted := time.Now()
@@ -101,8 +118,16 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		traceSwitch("playlist_session_ready id=%s dir=%s input=%s elapsed=%s", id, session.Dir, redactURLString(inputURL), time.Since(requestStarted))
 	} else if segmentIndex, isSegment := segmentIndexFromName(name); isSegment {
 		var err error
-		session, err = h.sessionForSegment(id, segmentIndex, name, r, requestStarted)
+		if boundSubtitleSession != nil {
+			session, err = h.sessionForSubtitleSegment(boundSubtitleSession, segmentIndex, name, r)
+		} else {
+			session, err = h.sessionForSegment(id, segmentIndex, name, r, requestStarted)
+		}
 		if err != nil {
+			if errors.Is(err, ErrSubtitleGenerationGone) {
+				http.Error(w, err.Error(), http.StatusGone)
+				return
+			}
 			logging.Errorf("transcode segment error id=%s file=%s err=%v", id, name, err)
 			if errors.Is(err, ErrTooManySessions) {
 				http.Error(w, err.Error(), http.StatusTooManyRequests)
@@ -200,6 +225,10 @@ func (h Handler) sessionForSegment(id string, segmentIndex int, name string, r *
 	if info, ok := h.Manager.MediaInfo(id); ok {
 		request.Media = info
 	}
+	if !request.HasSubtitleStreamIndex && request.Media.HasDefaultSubtitleStream {
+		request.SubtitleStreamIndex = request.Media.DefaultSubtitleStreamIndex
+		request.HasSubtitleStreamIndex = true
+	}
 	traceSwitch("segment_request id=%s file=%s segment=%d request_start_ticks=%d runtime_ticks=%s elapsed=%s query=%s", id, name, segmentIndex, request.StartTimeTicks, r.URL.Query().Get("runtimeTicks"), time.Since(requestStarted), redactURLString("?"+r.URL.RawQuery))
 
 	if session, ok := h.Manager.Get(id); ok {
@@ -210,6 +239,8 @@ func (h Handler) sessionForSegment(id string, segmentIndex int, name string, r *
 			traceSwitch("segment_decision id=%s file=%s segment=%d decision=restart reason=input_changed old_input=%s new_input=%s elapsed=%s", id, name, segmentIndex, redactURLString(session.InputURL), redactURLString(inputURL), time.Since(requestStarted))
 		case session.AudioStreamIndex != request.AudioStreamIndex:
 			traceSwitch("segment_decision id=%s file=%s segment=%d decision=restart reason=audio_changed old_audio=%d new_audio=%d elapsed=%s", id, name, segmentIndex, session.AudioStreamIndex, request.AudioStreamIndex, time.Since(requestStarted))
+		case session.SubtitleStreamIndex != request.SubtitleStreamIndex || session.HasSubtitleStreamIndex != request.HasSubtitleStreamIndex:
+			traceSwitch("segment_decision id=%s file=%s segment=%d decision=restart reason=subtitle_changed", id, name, segmentIndex)
 		case session.Quality == request.Quality && segmentReusable(session, segmentIndex, name):
 			traceSwitch("segment_decision id=%s file=%s segment=%d decision=hit session_start=%d dir=%s elapsed=%s", id, name, segmentIndex, session.SegmentStartIndex, session.Dir, time.Since(requestStarted))
 			h.Manager.RecordSegmentRequest(id, segmentIndex)
@@ -243,7 +274,9 @@ func (h Handler) ensureFromRequest(id string, r *http.Request) (*Session, error)
 	if inputURL == "" {
 		return nil, nil
 	}
-	return h.Manager.Ensure(id, requestFromHTTP(id, inputURL, r))
+	request := requestFromHTTP(id, inputURL, r)
+	request.subtitleNewMaster = true
+	return h.Manager.Ensure(id, request)
 }
 
 func (h Handler) writeEnsureError(w http.ResponseWriter, id string, err error) {
@@ -332,6 +365,7 @@ func segmentStartTicks(segmentIndex int, segmentTicks int64) int64 {
 
 func removeLocalAndPlaybackOnlyQuery(query url.Values) {
 	for _, key := range []string{
+		"sbGeneration",
 		"StartTimeTicks",
 		"runtimeTicks",
 		"actualSegmentLengthTicks",
@@ -372,6 +406,7 @@ func requestFromHTTP(id string, inputURL string, r *http.Request) Request {
 	if itemID == "" {
 		itemID = id
 	}
+	subtitleIndex, hasSubtitle := subtitleSelectionFromQuery(r.URL.RawQuery)
 	return Request{
 		Quality:                 qualityFromQuery(query),
 		InputURL:                inputURL,
@@ -382,6 +417,8 @@ func requestFromHTTP(id string, inputURL string, r *http.Request) Request {
 		UpstreamPlaySessionID:   playSessionIDFromURL(inputURL),
 		AudioStreamIndex:        int(int64Query(query.Get("AudioStreamIndex"))),
 		HasAudioStreamIndex:     query.Has("AudioStreamIndex"),
+		SubtitleStreamIndex:     subtitleIndex,
+		HasSubtitleStreamIndex:  hasSubtitle,
 		StartTimeTicks:          int64Query(query.Get("StartTimeTicks")),
 		RequestedStartTimeTicks: int64Query(query.Get("StartTimeTicks")),
 	}
@@ -401,6 +438,10 @@ func int64Query(raw string) int64 {
 }
 
 func waitForFile(ctx context.Context, path string, timeout time.Duration, onPoll func() bool) bool {
+	return waitForReady(ctx, timeout, func() bool { return fileExists(path) }, onPoll)
+}
+
+func waitForReady(ctx context.Context, timeout time.Duration, ready func() bool, onPoll func() bool) bool {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(200 * time.Millisecond)
@@ -410,10 +451,8 @@ func waitForFile(ctx context.Context, path string, timeout time.Duration, onPoll
 		if ctx.Err() != nil || (onPoll != nil && !onPoll()) {
 			return false
 		}
-		if info, err := filepath.Abs(path); err == nil && info != "" {
-			if fileExists(path) {
-				return true
-			}
+		if ready() {
+			return true
 		}
 		select {
 		case <-ctx.Done():

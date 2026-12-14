@@ -53,6 +53,15 @@ A slow upstream or large MP4 `moov` metadata can delay FFmpeg's first segment be
 
 Clients, outer reverse proxies, and gateways may enforce shorter timeouts. Configure those layers to allow enough time as well; this setting cannot override their limits.
 
+### Embedded MOV_TEXT subtitles
+
+During local transcoding, the selected embedded `mov_text` / `tx3g` track is converted into an HLS WebVTT rendition using the same FFmpeg input and process as video. No subtitle burn-in or second whole-media extraction is used. The upstream default is respected; `SubtitleStreamIndex=-1` explicitly disables subtitles.
+
+- A real HLS master references separate video and subtitle playlists, preserving authentication and playback identity on child resources.
+- Spanning cues and video-segment-only seeks are supported. A new playback configuration, subtitle change, or explicit subtitle disable invalidates old rendition links.
+- External SRT retains upstream delivery. Direct playback metadata is unchanged. Other embedded formats such as ASS and PGS are outside this feature's scope; no OCR or automatic burn-in is performed.
+- Automated tests cover real MP4/MOV_TEXT encoding, spanning cues, forward/backward seeks, ownership, stale links, and races. The NAS's existing FFmpeg image and full VAAPI path were exercised. Actual Android subtitle controls and sustained client playback still need device validation. Arbitrary variable-frame-rate sources are not guaranteed mathematically exact alignment with the synthetic segment grid.
+
 ## Dashboard
 
 Set `server.dashboard_password` and open `/emby_transcoder`. The dashboard shows encoding speed, HLS upload rate, sent bytes and output buffer status. It supports Chinese/English, configuration editing and service restart. Editing requires a writable configuration mount; the fnOS template mounts configuration read-only.

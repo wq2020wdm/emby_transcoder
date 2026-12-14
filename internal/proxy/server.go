@@ -303,6 +303,14 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 						Title:    audio.Title,
 					})
 				}
+				mediaInfo.DefaultSubtitleStreamIndex = source.DefaultSubtitleStreamIndex
+				mediaInfo.HasDefaultSubtitleStream = source.HasDefaultSubtitleStream
+				for _, subtitle := range source.SubtitleStreams {
+					mediaInfo.SubtitleStreams = append(mediaInfo.SubtitleStreams, transcode.SubtitleStreamInfo{
+						Index: subtitle.Index, Ordinal: subtitle.Ordinal, Codec: subtitle.Codec,
+						Language: subtitle.Language, Title: subtitle.Title, IsExternal: subtitle.IsExternal,
+					})
+				}
 				s.transcodeManager.RememberMedia(source.SessionID, mediaInfo)
 				logging.Infof(
 					"playbackinfo source item=%s session=%s index=%d source_id=%q direct=%t transcode=%t local_required=%t after=%s",
